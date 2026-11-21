@@ -51,6 +51,16 @@ in Settings (or `admin_bind = "0.0.0.0:8091"` in `config.toml`) and restart.
   address, to `tls_hostnames`.
 * To reach it from the internet, create a second playit.gg TCP tunnel to port 8091. Use a strong admin password.
 
+## Download a ready-to-run build
+
+Every version is built automatically on GitHub and published as a Release:
+**[rtmp-relay releases](https://github.com/meowserkat/claude-projects/releases?q=rtmp-relay)**.
+Download `rtmp-relay-portable.zip` from the newest one, unzip it on any Windows 10/11 64-bit PC and run
+`rtmp-relay.exe`. Nothing else needs to be installed. (The repository is private: sign in to GitHub first.)
+
+New releases are published when the version in `Cargo.toml` changes on `main`
+(workflow: `.github/workflows/rtmp-relay-release.yml`).
+
 ## Running on another PC (portable, nothing to install)
 
 On your build PC, double-click **`build-release.bat`** (or run it from a terminal). It runs `cargo build --release` and creates:

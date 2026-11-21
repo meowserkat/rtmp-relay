@@ -3,6 +3,12 @@
 Versioning is `MAJOR.MINOR.PATCH`. While the project is in early development it stays at `0.0.x`,
 where `x` is the number of change sets since the project started.
 
+## 0.0.17 — 2026-11-21
+### Added
+- Automatic Windows builds on GitHub: when the version changes on `main`, GitHub Actions builds rtmp-relay and
+  publishes a Release (tag `rtmp-relay-v<version>`) with `rtmp-relay-portable.zip`, ready to run with nothing to
+  install. README links to the releases.
+
 ## 0.0.16 — 2026-11-21
 Security and performance review.
 ### Security
