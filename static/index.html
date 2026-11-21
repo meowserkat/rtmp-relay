@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Live</title>
+<style>
+  :root { --bg:#0b0d10; --fg:#e8eaed; --muted:#8a9099; --accent:#e5484d; --line:#2a3038; --chip:#1b2027; }
+  * { box-sizing:border-box }
+  body { margin:0; background:var(--bg); color:var(--fg); font:15px/1.4 system-ui,-apple-system,Segoe UI,sans-serif;
+         min-height:100vh; display:flex; align-items:center; justify-content:center; padding:16px }
+  .wrap { width:100%; max-width:1280px }
+  .player { position:relative; background:#000; aspect-ratio:16/9; border-radius:10px; overflow:hidden; border:1px solid var(--line) }
+  video { width:100%; height:100%; display:block; background:#000 }
+  .overlay { position:absolute; inset:0; display:flex; align-items:center; justify-content:center;
+             background:rgba(0,0,0,.65); font-size:18px; text-align:center; padding:16px }
+  .overlay.has-img { background:#000 }
+  .overlay img { position:absolute; inset:0; width:100%; height:100%; object-fit:contain }
+  .overlay.has-img #overlayText { position:absolute; left:50%; bottom:14px; transform:translateX(-50%);
+             background:rgba(0,0,0,.6); padding:5px 12px; border-radius:6px; font-size:14px }
+  .hidden { display:none !important }
+  .bar { display:flex; justify-content:space-between; align-items:center; margin-top:10px; color:var(--muted); font-size:13px; gap:8px; flex-wrap:wrap }
+  .badge { display:inline-flex; gap:7px; align-items:center; font-weight:600; letter-spacing:.04em }
+  .dot { width:9px; height:9px; border-radius:50%; background:var(--muted); flex:none }
+  .on .dot, .chip.live .dot { background:var(--accent) }
+  .on .dot { box-shadow:0 0 0 0 rgba(229,72,77,.6); animation:pulse 1.6s infinite }
+  .on { color:var(--fg) }
+  @keyframes pulse { 70% { box-shadow:0 0 0 8px rgba(229,72,77,0) } 100% { box-shadow:0 0 0 0 rgba(229,72,77,0) } }
+  button { background:var(--chip); color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:6px 12px; cursor:pointer; font:inherit }
+  button:hover { border-color:#3b434e }
+  .brand { display:flex; align-items:center; margin-bottom:12px }
+  .brand img { height:48px; max-width:min(320px,70vw); object-fit:contain; object-position:left center }
+  .footer-text { margin-top:14px; text-align:center; color:var(--muted); font-size:14px; white-space:pre-line; overflow-wrap:anywhere }
+  .streams { display:flex; gap:8px; flex-wrap:wrap; margin-top:12px }
+  .chip { display:inline-flex; align-items:center; gap:7px; border-radius:99px; padding:6px 14px; font-size:13px }
+  .chip.sel { background:var(--fg); color:var(--bg); border-color:var(--fg) }
+  .chip .n { color:var(--muted); font-size:12px } .chip.sel .n { color:#555 }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="brand hidden" id="brand"><img id="logo" alt="Logo"></div>
+  <div class="player">
+    <video id="video" muted playsinline controls></video>
+    <div id="overlay" class="overlay"><img id="offlineImg" class="hidden" alt=""><span id="overlayText">Connecting…</span></div>
+  </div>
+  <div class="bar">
+    <span id="badge" class="badge"><span class="dot"></span><span id="badgeText">OFFLINE</span></span>
+    <span><span id="count"></span>&nbsp; <button id="unmute">🔊 Unmute</button></span>
+  </div>
+  <div id="streams" class="streams hidden"></div>
+  <div id="footerText" class="footer-text hidden"></div>
+</div>
+<!-- Video player: served by this server (embedded in the .exe); CDN only as a fallback. -->
+<script src="mpegts.min.js"></script>
+<script>window.mpegts || document.write('<script src="https://cdn.jsdelivr.net/npm/mpegts.js@1.8.0/dist/mpegts.min.js"><\/script>')</script>
+<script>
+const $ = id => document.getElementById(id);
+const video = $('video');
+let player = null, playingUrl = null, imgVersion = null;
+// null = follow the main (program) feed; otherwise a stream name
+let selected = new URLSearchParams(location.search).get('stream') || null;
+
+function show(msg, withImage) {
+  const useImg = withImage && imgVersion != null;
+  $('overlay').classList.remove('hidden');
+  $('overlay').classList.toggle('has-img', useImg);
+  $('offlineImg').classList.toggle('hidden', !useImg);
+  if (useImg) { const src = 'offline-image?v=' + imgVersion; if ($('offlineImg').getAttribute('src') !== src) $('offlineImg').src = src; }
+  $('overlayText').textContent = msg;
+}
+function hide() { $('overlay').classList.add('hidden'); }
+
+function stop() {
+  if (!player) return;
+  try { player.pause(); player.unload(); player.detachMediaElement(); player.destroy(); } catch (e) {}
+  player = null; playingUrl = null;
+}
+
+function streamUrl() {
+  const u = new URL('live.flv', location.href);
+  if (selected) u.searchParams.set('stream', selected);
+  return u.href;
+}
+
+function start() {
+  stop();
+  if (!window.mpegts || !mpegts.getFeatureList().mseLivePlayback) {
+    show('This browser cannot play the stream (Media Source Extensions not supported).');
+    return;
+  }
+  playingUrl = streamUrl();
+  player = mpegts.createPlayer(
+    { type: 'flv', isLive: true, url: playingUrl },
+    { enableStashBuffer: false, liveBufferLatencyChasing: true, liveBufferLatencyMaxLatency: 3,
+      liveBufferLatencyMinRemain: 0.5, autoCleanupSourceBuffer: true });
+  player.attachMediaElement(video);
+  player.on(mpegts.Events.ERROR, () => { stop(); show('Reconnecting…'); });
+  player.on(mpegts.Events.LOADING_COMPLETE, () => { stop(); });
+  player.load();
+  video.play().catch(() => {});
+}
+
+function select(name) {
+  selected = name;
+  const u = new URL(location.href);
+  if (name) u.searchParams.set('stream', name); else u.searchParams.delete('stream');
+  history.replaceState(null, '', u);
+  stop(); show('Switching…'); poll();
+}
+
+video.addEventListener('playing', hide);
+$('unmute').onclick = () => { video.muted = false; video.play().catch(() => {}); $('unmute').classList.add('hidden'); };
+
+function renderStreams(s) {
+  const box = $('streams');
+  box.classList.toggle('hidden', !s.picker);
+  if (!s.picker) return;
+  const chip = (label, name, live, n) =>
+    `<button class="chip ${selected === name ? 'sel' : ''} ${live ? 'live' : ''}" data-name="${name ?? ''}">
+      <span class="dot"></span>${label}${n != null ? ` <span class="n">${n}</span>` : ''}</button>`;
+  box.innerHTML = chip('Main feed', null, s.program_live, null) +
+    s.streams.map(x => chip(x.name.replace(/[<>&"]/g, ''), x.name, x.live, x.viewers)).join('');
+  box.querySelectorAll('button').forEach(b => b.onclick = () => select(b.dataset.name || null));
+}
+
+async function poll() {
+  try {
+    const s = await (await fetch('status', { cache: 'no-store' })).json();
+    imgVersion = s.offline_image ?? null;
+    $('brand').classList.toggle('hidden', s.logo == null);
+    if (s.logo != null) { const src = 'logo?v=' + s.logo; if ($('logo').getAttribute('src') !== src) $('logo').src = src; }
+    $('footerText').textContent = s.footer_text || '';   // textContent: shown as plain text, never HTML
+    $('footerText').classList.toggle('hidden', !s.footer_text);
+    $('count').textContent = s.viewers + ' watching';
+    // Picker hidden or stream unpublished: fall back to the main feed.
+    if (selected && !s.streams.some(x => x.name === selected)) {
+      selected = null;
+      const u = new URL(location.href); u.searchParams.delete('stream'); history.replaceState(null, '', u);
+    }
+    renderStreams(s);
+    const target = selected ? s.streams.find(x => x.name === selected) : null;
+    const live = selected ? !!target && target.live : s.program_live;
+    const playable = s.state === 'on' && live;
+    $('badge').classList.toggle('on', playable);
+    $('badgeText').textContent = playable ? 'LIVE' + (selected ? ' · ' + selected : '')
+                                          : (s.state === 'paused' ? 'PAUSED' : 'OFFLINE');
+    if (s.state === 'paused') { show('Broadcast paused — back shortly', true); }
+    else if (!playable) { stop(); show(s.state === 'off' ? 'Broadcast is off' : 'Stream offline', true); }
+    else if (!player || playingUrl !== streamUrl()) { show('Connecting…'); start(); }
+    else if (!video.paused && video.readyState > 2) { hide(); }
+  } catch (e) { show('Connection lost — retrying…'); }
+}
+poll();
+setInterval(poll, 3000);
+</script>
+</body>
+</html>

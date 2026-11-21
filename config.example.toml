@@ -1,0 +1,47 @@
+# Copy to config.toml (or just run the binary once; it creates one with a random
+# stream key and admin password and prints the password).
+
+rtmp_bind   = "0.0.0.0:1935"      # OBS connects here
+viewer_bind = "0.0.0.0:8090"      # public viewer page: https://<ip>:8090/
+admin_bind  = "0.0.0.0:8091"      # admin panel (HTTPS + sign-in); 127.0.0.1 = this PC only
+
+app_name   = "live"               # OBS server URL: rtmp://<ip>:1935/live
+program    = "main"               # stream on the viewers' main feed (needn't be published)
+show_stream_picker = false        # let viewers pick among published streams (needs 2+ published)
+
+admin_user     = "admin"
+# Admin password: on first start this plain-text value is replaced by admin_password_hash
+# and removed from the file. To reset a forgotten password, add this line again and restart.
+admin_password = "change-me-please"
+
+# viewer_password = "secret"      # uncomment to require a password to watch
+
+whitelist_enabled = false         # true = only IPs below may watch
+whitelist = ["192.168.1.0/24"]
+blacklist = ["198.51.100.23"]
+
+trust_proxy_headers = false       # true only behind your own nginx/caddy
+viewer_log = "viewers.log"        # JSON lines: connect / disconnect / denied / kick
+initial_state = "on"              # on | paused | off
+
+# HTTPS for both the viewer page and the admin panel.
+https = true
+# Real certificate (e.g. from Let's Encrypt / win-acme). Leave both out to use an
+# auto-generated self-signed certificate stored in ./tls/ (browsers will warn).
+# tls_cert = "C:/certs/fullchain.pem"
+# tls_key  = "C:/certs/privkey.pem"
+# Extra names/IPs for the self-signed cert. Delete the ./tls folder after changing this.
+tls_hostnames = ["192.168.1.50", "stream.example.com"]
+
+# offline_image = "offline-image.png"   # set automatically when you upload from the admin panel
+
+# Inbound streams (managed from the admin panel). Each OBS uses its own key.
+[[streams]]
+name = "main"
+key = "change-me-to-something-long"
+published = true
+
+[[streams]]
+name = "cam2"
+key = "another-long-random-key"
+published = false

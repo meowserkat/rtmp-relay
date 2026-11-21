@@ -1,0 +1,8 @@
+# Link the Microsoft C runtime statically, so rtmp-relay.exe runs on any Windows 10/11 x64 PC
+# without installing the "Visual C++ Redistributable" (vcruntime140.dll).
+# Note: a RUSTFLAGS environment variable, if set, overrides this file.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

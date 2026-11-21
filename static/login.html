@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Stream Control · Sign in</title>
+<style>
+  :root { --bg:#0e1116; --panel:#161a21; --line:#262c35; --fg:#e6e8eb; --muted:#8b939e; --in:#4c8dff; --off:#e5484d; }
+  * { box-sizing:border-box }
+  body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center; padding:16px;
+         background:var(--bg); color:var(--fg); font:14px/1.45 system-ui,-apple-system,Segoe UI,sans-serif }
+  form { width:100%; max-width:340px; background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:24px }
+  .logo { display:flex; justify-content:center; margin-bottom:14px }
+  .logo img { height:44px; max-width:240px; object-fit:contain }
+  h1 { font-size:17px; margin:0 0 18px; text-align:center; font-weight:600 }
+  label { display:block; color:var(--muted); font-size:12px; margin:12px 0 4px }
+  input { width:100%; font:inherit; background:var(--bg); color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:9px 10px }
+  input:focus { outline:none; border-color:var(--in) }
+  button { width:100%; margin-top:18px; font:inherit; font-weight:600; background:var(--in); color:#fff; border:0; border-radius:6px; padding:10px; cursor:pointer }
+  button:disabled { opacity:.6; cursor:default }
+  .err { color:#ff8a8d; font-size:13px; margin-top:12px; min-height:1.2em; text-align:center }
+  .hidden { display:none }
+</style>
+</head>
+<body>
+<form id="f" autocomplete="on">
+  <div class="logo hidden" id="logoWrap"><img id="logo" alt=""></div>
+  <h1>Stream Control</h1>
+  <label for="user">User name</label>
+  <input id="user" name="username" autocomplete="username" required autofocus>
+  <label for="pw">Password</label>
+  <input id="pw" name="password" type="password" autocomplete="current-password" required>
+  <button id="go" type="submit">Sign in</button>
+  <div class="err" id="err" role="alert"></div>
+</form>
+<script>
+const $ = id => document.getElementById(id);
+// Show the uploaded logo if there is one.
+$('logo').onload = () => $('logoWrap').classList.remove('hidden');
+$('logo').src = 'login-logo';
+$('f').onsubmit = async e => {
+  e.preventDefault();
+  $('go').disabled = true; $('err').textContent = '';
+  try {
+    const r = await fetch('api/login', { method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({ user: $('user').value, password: $('pw').value }) });
+    const j = await r.json().catch(() => ({}));
+    if (r.ok) { location.replace('./'); return; }
+    $('err').textContent = j.error || ('Sign-in failed (' + r.status + ')');
+    $('pw').value = ''; $('pw').focus();
+  } catch (x) { $('err').textContent = 'Cannot reach the server.'; }
+  $('go').disabled = false;
+};
+</script>
+</body>
+</html>

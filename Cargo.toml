@@ -1,0 +1,37 @@
+[package]
+name = "rtmp-relay"
+version = "0.0.16"
+edition = "2021"
+description = "RTMP ingest (OBS) -> browser live stream (HTTP-FLV) with a web control panel"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
+axum = "0.8"
+rml_rtmp = "0.8"
+bytes = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+parking_lot = "0.12"
+ipnet = "2"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+rand = "0.9"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["chrono"] }
+# HTTP(S) server loop (own accept loop so PROXY protocol headers can be read before TLS)
+hyper = { version = "1", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["server-auto", "tokio", "service"] }
+tower = { version = "0.5", features = ["util"] }
+# HTTPS: rustls with the `ring` crypto backend (no cmake/NASM needed on Windows)
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+rustls-pemfile = "2"
+rcgen = "0.13"
+# Already used by rustls; used directly for PBKDF2 password hashing.
+ring = "0.17"
+# CPU / memory stats
+# Only the "system" feature (CPU, memory, own process): much less of the huge `windows` crate to compile.
+sysinfo = { version = "0.33", default-features = false, features = ["system"] }
