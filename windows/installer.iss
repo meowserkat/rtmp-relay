@@ -178,8 +178,8 @@ begin
   begin
     if not LoadStringFromFile(LogFile, Output) then
       Output := '(no output)';
-    MsgBox('The RTMP Relay service could not be installed or started:' + #13#10#13#10 + String(Output) +
-      #13#10 + 'Details: ' + LogFile, mbError, MB_OK);
+    MsgBox('The RTMP Relay service could not be installed or started:' + #13#10#13#10 + String(Output) + #13#10 +
+      'Details: ' + LogFile, mbError, MB_OK);
   end;
 end;
 
@@ -188,7 +188,7 @@ begin
   if CurUninstallStep = usUninstall then
     RunRelay('uninstall', ExpandConstant('{tmp}\rtmp-relay-uninstall.log'));
   if (CurUninstallStep = usPostUninstall) and DirExists(DataDir) and (not UninstallSilent) then
-    if MsgBox('Also delete the RTMP Relay settings, stream keys, certificate and logs?' + #13#10#13#10 + DataDir +
-        #13#10#13#10 + 'Choose No to keep them for a later reinstall.', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+    if MsgBox('Also delete the RTMP Relay settings, stream keys, certificate and logs?' + #13#10#13#10 + DataDir + #13#10#13#10 +
+        'Choose No to keep them for a later reinstall.', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
       DelTree(DataDir, True, True, True);
 end;
