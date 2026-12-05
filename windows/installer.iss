@@ -106,6 +106,9 @@ begin
     'The admin user name is "admin". Use at least 8 characters; you can change it later in the admin panel''s Settings menu.');
   PwPage.Add('Password:', True);
   PwPage.Add('Confirm password:', True);
+  { /ADMINPASSWORD= fills the page (used by silent installs). }
+  PwPage.Values[0] := PasswordParam;
+  PwPage.Values[1] := PasswordParam;
 end;
 
 function ShouldSkipPage(PageID: Integer): Boolean;
@@ -117,6 +120,9 @@ end;
 function NextButtonClick(CurPageID: Integer): Boolean;
 begin
   Result := True;
+  { Silent installs are validated in InitializeSetup; Inno still calls this for each page then. }
+  if WizardSilent then
+    Exit;
   if CurPageID = PwPage.ID then
   begin
     if Length(PwPage.Values[0]) < 8 then
