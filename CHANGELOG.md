@@ -3,6 +3,17 @@
 Versioning is `MAJOR.MINOR.PATCH`. While the project is in early development it stays at `0.0.x`,
 where `x` is the number of change sets since the project started.
 
+## 0.0.19 — 2026-12-05
+### Added
+- **Windows installer** `rtmp-relay-setup.exe` (published with each release): installs to Program Files, asks for
+  the admin password, keeps settings in `C:\ProgramData\RTMP Relay` (Administrators, SYSTEM and the service only),
+  installs and starts the auto-start Windows service, and adds an uninstaller to Apps & features. Upgrades keep
+  settings. Silent install: `/VERYSILENT /SUPPRESSMSGBOXES /ADMINPASSWORD=...`.
+- Every release build now installs and uninstalls the real installer on Windows and signs in with the chosen
+  password before publishing.
+### Fixed
+- `config.toml` saved with a UTF-8 byte-order mark (e.g. by Notepad) now loads.
+
 ## 0.0.18 — 2026-12-05
 ### Added
 - **Windows service**: `rtmp-relay.exe install` installs and starts the "RTMP Relay" service, which starts

@@ -1,6 +1,6 @@
 [package]
 name = "rtmp-relay"
-version = "0.0.18"
+version = "0.0.19"
 edition = "2021"
 description = "RTMP ingest (OBS) -> browser live stream (HTTP-FLV) with a web control panel"
 

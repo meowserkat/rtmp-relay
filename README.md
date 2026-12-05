@@ -51,9 +51,34 @@ in Settings (or `admin_bind = "0.0.0.0:8091"` in `config.toml`) and restart.
   address, to `tls_hostnames`.
 * To reach it from the internet, create a second playit.gg TCP tunnel to port 8091. Use a strong admin password.
 
+## Install on Windows / Windows Server (installer)
+
+Download **`rtmp-relay-setup.exe`** from the newest
+[rtmp-relay release](https://github.com/meowserkat/claude-projects/releases?q=rtmp-relay) and run it on the server.
+Nothing else needs to be installed: no Rust, no runtimes.
+
+The installer:
+
+1. asks for the **admin password** for the admin panel (user name `admin`);
+2. installs `rtmp-relay.exe` to `C:\Program Files\RTMP Relay\`;
+3. keeps settings, certificate and logs in `C:\ProgramData\RTMP Relay\` (readable only by Administrators and the
+   service, since it holds stream keys);
+4. installs and starts the **RTMP Relay** Windows service (starts with Windows, restarts on failure) and adds the
+   Windows Firewall rule.
+
+Then open `https://<server-ip>:8091/` and sign in. Running a newer `rtmp-relay-setup.exe` upgrades in place and keeps
+all settings. To remove it: **Settings → Apps → RTMP Relay → Uninstall** (it asks whether to also delete the
+settings folder).
+
+Windows SmartScreen may say "Windows protected your PC" because the installer isn't code-signed: click
+**More info → Run anyway**. Security software (e.g. SentinelOne) may need to allow it as well.
+
+Unattended install: `rtmp-relay-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /ADMINPASSWORD=your-password`
+(the password is required for a first silent install).
+
 ## Run as a Windows service (starts with Windows)
 
-On Windows 10/11 or Windows Server, rtmp-relay can run as a background service that starts automatically at boot,
+Using the installer above does all of this for you. Without the installer (portable zip): on Windows 10/11 or Windows Server, rtmp-relay can run as a background service that starts automatically at boot,
 with no one signed in.
 
 1. Put the program in a permanent folder, e.g. `C:\rtmp-relay\` (not Downloads). That folder becomes the data folder

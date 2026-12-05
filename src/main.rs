@@ -28,7 +28,8 @@ fn random(n: usize) -> String {
 
 pub fn load_or_create(path: &PathBuf) -> anyhow::Result<Config> {
     let mut cfg: Config = if path.exists() {
-        toml::from_str(&std::fs::read_to_string(path)?)?
+        // Ignore a UTF-8 byte-order mark (added by Notepad and some installers).
+        toml::from_str(std::fs::read_to_string(path)?.trim_start_matches('\u{feff}'))?
     } else {
         Config::default()
     };

@@ -15,3 +15,4 @@
 /static/vendor/
 /rtmp-relay.log
 /rtmp-relay.log.*
+/install.log
