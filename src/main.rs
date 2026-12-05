@@ -486,6 +486,9 @@ pub fn run_blocking(config_file: PathBuf, shutdown: Option<tokio::sync::watch::R
 }
 
 async fn run(path: PathBuf, shutdown: Option<tokio::sync::watch::Receiver<bool>>) -> anyhow::Result<()> {
+    // The ring provider is deprecated in newer rustls in favour of aws-lc-rs, which needs CMake/NASM to build on
+    // Windows. ring is still supported and keeps the build simple, so it stays.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let cfg = load_or_create(&path)?;
