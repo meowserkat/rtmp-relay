@@ -1,6 +1,6 @@
 [package]
 name = "rtmp-relay"
-version = "0.0.17"
+version = "0.0.18"
 edition = "2021"
 description = "RTMP ingest (OBS) -> browser live stream (HTTP-FLV) with a web control panel"
 
@@ -35,3 +35,7 @@ ring = "0.17"
 # CPU / memory stats
 # Only the "system" feature (CPU, memory, own process): much less of the huge `windows` crate to compile.
 sysinfo = { version = "0.33", default-features = false, features = ["system"] }
+
+[target.'cfg(windows)'.dependencies]
+# Windows service support (install / start / stop / run under the Service Control Manager)
+windows-service = "0.8"

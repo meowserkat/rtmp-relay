@@ -51,6 +51,38 @@ in Settings (or `admin_bind = "0.0.0.0:8091"` in `config.toml`) and restart.
   address, to `tls_hostnames`.
 * To reach it from the internet, create a second playit.gg TCP tunnel to port 8091. Use a strong admin password.
 
+## Run as a Windows service (starts with Windows)
+
+On Windows 10/11 or Windows Server, rtmp-relay can run as a background service that starts automatically at boot,
+with no one signed in.
+
+1. Put the program in a permanent folder, e.g. `C:\rtmp-relay\` (not Downloads). That folder becomes the data folder
+   (config, certificate, logs). If you already have a `config.toml`, put it there too.
+2. Close any copy of rtmp-relay running in a console window (it would hold the ports).
+3. Double-click **`install-service.bat`** (it asks for administrator rights), or in an administrator prompt run:
+   `rtmp-relay.exe install`
+
+That installs and starts the **RTMP Relay** service. It:
+
+* starts automatically with Windows (delayed start, so networking is ready), and restarts itself if it fails;
+* runs under the low-privilege built-in **Local Service** account, which is given write access to the data folder;
+* adds a Windows Firewall rule for `rtmp-relay.exe` (services can't show the "allow access" prompt);
+* writes its log to `rtmp-relay.log` in the data folder (rotated at 20 MB), since there is no console window.
+
+If no `config.toml` exists yet, `install` creates one and prints the generated admin password in that window: write it down.
+
+Managing it (administrator prompt), or use `services.msc`:
+
+```
+rtmp-relay.exe status
+rtmp-relay.exe stop
+rtmp-relay.exe start
+rtmp-relay.exe uninstall      (or double-click uninstall-service.bat)
+```
+
+Settings marked "after restart" in the admin panel need `rtmp-relay.exe stop` then `start`. To update the program:
+`stop`, replace `rtmp-relay.exe`, `start`. Uninstalling keeps your config, certificate and logs.
+
 ## Download a ready-to-run build
 
 Every version is built automatically on GitHub and published as a Release:

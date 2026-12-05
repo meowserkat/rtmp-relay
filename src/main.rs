@@ -1,6 +1,7 @@
 mod auth;
 mod proxy;
 mod rtmp;
+mod service;
 mod state;
 mod web;
 
@@ -25,7 +26,7 @@ fn random(n: usize) -> String {
     rand::rng().sample_iter(&Alphanumeric).take(n).map(char::from).collect()
 }
 
-fn load_or_create(path: &PathBuf) -> anyhow::Result<Config> {
+pub fn load_or_create(path: &PathBuf) -> anyhow::Result<Config> {
     let mut cfg: Config = if path.exists() {
         toml::from_str(&std::fs::read_to_string(path)?)?
     } else {
@@ -348,14 +349,12 @@ async fn stats_ticker(st: Arc<AppState>) {
     }
 }
 
-/// Pick the data folder (config.toml, tls/, viewers.log, uploaded images) and make it the working
-/// directory, so every relative path in the config resolves there no matter how the program was started.
-///   1. `rtmp-relay.exe <path\to\config.toml>`  -> that file's folder
-///   2. config.toml in the current folder        -> current folder (how it ran before 0.0.13)
-///   3. otherwise                                 -> the folder containing the .exe (double-click / copied install)
-fn data_folder() -> anyhow::Result<PathBuf> {
-    let (dir, file) = if let Some(arg) = std::env::args().nth(1) {
-        let p = PathBuf::from(arg);
+/// Where config.toml lives: (folder, file name). No side effects.
+///   1. an explicit path (`rtmp-relay.exe <config.toml>`, or the service's argument) -> that file's folder
+///   2. config.toml in the current folder                                         -> current folder
+///   3. otherwise                                                                  -> the folder containing the .exe
+pub fn resolve_config(arg: Option<PathBuf>) -> anyhow::Result<(PathBuf, PathBuf)> {
+    Ok(if let Some(p) = arg {
         let p = if p.is_absolute() { p } else { std::env::current_dir()?.join(p) };
         let file = p.file_name().map(PathBuf::from).unwrap_or_else(|| "config.toml".into());
         (p.parent().map(PathBuf::from).unwrap_or(std::env::current_dir()?), file)
@@ -364,16 +363,101 @@ fn data_folder() -> anyhow::Result<PathBuf> {
     } else {
         let exe = std::env::current_exe()?;
         (exe.parent().map(PathBuf::from).unwrap_or(std::env::current_dir()?), PathBuf::from("config.toml"))
-    };
+    })
+}
+
+/// Pick the data folder (config.toml, tls/, viewers.log, uploaded images) and make it the working
+/// directory, so every relative path in the config resolves there no matter how the program was started.
+pub fn data_folder(arg: Option<PathBuf>) -> anyhow::Result<PathBuf> {
+    let (dir, file) = resolve_config(arg)?;
     std::fs::create_dir_all(&dir)?;
     std::env::set_current_dir(&dir)?;
-    tracing::info!("data folder: {}", dir.display());
     Ok(file)
 }
 
+/// Log to the console (host local time, 24-hour), or to rtmp-relay.log in the data folder when running
+/// as a Windows service (there is no console then). The file is rotated to .1 at 20 MB.
+pub fn init_tracing(to_file: bool) {
+    let timer = tracing_subscriber::fmt::time::ChronoLocal::new("%Y-%m-%d %H:%M:%S%.3f".to_string());
+    if to_file {
+        let path = std::path::Path::new("rtmp-relay.log");
+        if std::fs::metadata(path).map(|m| m.len() > 20 * 1024 * 1024).unwrap_or(false) {
+            let _ = std::fs::rename(path, "rtmp-relay.log.1");
+        }
+        if let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            tracing_subscriber::fmt()
+                .with_target(false)
+                .with_ansi(false)
+                .with_timer(timer)
+                .with_writer(std::sync::Mutex::new(f))
+                .init();
+            return;
+        }
+    }
+    tracing_subscriber::fmt().with_target(false).with_timer(timer).init();
+}
+
+enum Cmd {
+    /// Run in this console (optionally with a config path, as before).
+    Run(Option<PathBuf>),
+    /// Started by Windows as a service.
+    Service(PathBuf),
+    Install(Option<PathBuf>),
+    Uninstall,
+    Start,
+    Stop,
+    Status,
+    Help,
+}
+
+fn parse_args() -> Cmd {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let first = args.first().map(|a| a.to_ascii_lowercase());
+    let second = args.get(1).map(PathBuf::from);
+    match first.as_deref() {
+        None => Cmd::Run(None),
+        Some("service") => match second {
+            Some(p) => Cmd::Service(p),
+            None => Cmd::Help,
+        },
+        Some("install") => Cmd::Install(second),
+        Some("uninstall") | Some("remove") => Cmd::Uninstall,
+        Some("start") => Cmd::Start,
+        Some("stop") => Cmd::Stop,
+        Some("status") => Cmd::Status,
+        Some("help") | Some("-h") | Some("--help") | Some("/?") | Some("-?") => Cmd::Help,
+        Some(_) => Cmd::Run(args.first().map(PathBuf::from)),
+    }
+}
+
+fn print_help() {
+    println!("rtmp-relay {}", env!("CARGO_PKG_VERSION"));
+    println!();
+    println!("  rtmp-relay.exe                    run in this window (data folder: next to the .exe)");
+    println!("  rtmp-relay.exe <config.toml>      run with a specific config file");
+    println!();
+    println!("Windows service (run as administrator):");
+    println!("  rtmp-relay.exe install [config]   install as a service that starts with Windows, and start it");
+    println!("  rtmp-relay.exe uninstall          stop and remove the service");
+    println!("  rtmp-relay.exe start | stop       start or stop the service");
+    println!("  rtmp-relay.exe status             show whether the service is installed and running");
+}
+
 fn main() {
-    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime");
-    if let Err(e) = rt.block_on(run()) {
+    let result = match parse_args() {
+        Cmd::Run(config) => run_console(config),
+        Cmd::Service(config) => service::run_as_service(config),
+        Cmd::Install(config) => service::install(config),
+        Cmd::Uninstall => service::uninstall(),
+        Cmd::Start => service::start(),
+        Cmd::Stop => service::stop(),
+        Cmd::Status => service::status(),
+        Cmd::Help => {
+            print_help();
+            Ok(())
+        }
+    };
+    if let Err(e) = result {
         eprintln!("\nError: {e:#}");
         // When started by double-click the console would close instantly; keep the message visible.
         use std::io::IsTerminal;
@@ -385,15 +469,25 @@ fn main() {
     }
 }
 
-async fn run() -> anyhow::Result<()> {
-    // Console log: host local time, 24-hour.
-    tracing_subscriber::fmt()
-        .with_target(false)
-        .with_timer(tracing_subscriber::fmt::time::ChronoLocal::new("%Y-%m-%d %H:%M:%S%.3f".to_string()))
-        .init();
+fn run_console(config: Option<PathBuf>) -> anyhow::Result<()> {
+    init_tracing(false);
+    let file = data_folder(config)?;
+    tracing::info!("data folder: {}", std::env::current_dir()?.display());
+    run_blocking(file, None)
+}
+
+/// Run the server until it fails or, when `shutdown` is given, until it becomes true.
+pub fn run_blocking(config_file: PathBuf, shutdown: Option<tokio::sync::watch::Receiver<bool>>) -> anyhow::Result<()> {
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let result = rt.block_on(run(config_file, shutdown));
+    // Don't let an open connection hold up a service stop.
+    rt.shutdown_timeout(Duration::from_secs(5));
+    result
+}
+
+async fn run(path: PathBuf, shutdown: Option<tokio::sync::watch::Receiver<bool>>) -> anyhow::Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    let path = data_folder()?;
     let cfg = load_or_create(&path)?;
     let tls = load_tls(&cfg).await?;
     let st = AppState::new(path, cfg.clone(), tls);
@@ -412,6 +506,14 @@ async fn run() -> anyhow::Result<()> {
         cfg.rtmp_bind.rsplit(':').next().unwrap_or("1935"),
         cfg.app_name
     );
-    admin.await?;
+    match shutdown {
+        Some(mut stop) => {
+            tokio::select! {
+                r = admin => r?,
+                _ = stop.wait_for(|stopping| *stopping) => tracing::info!("stop requested, shutting down"),
+            }
+        }
+        None => admin.await?,
+    }
     Ok(())
 }

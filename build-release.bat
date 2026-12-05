@@ -19,6 +19,8 @@ copy /y "target\release\rtmp-relay.exe" "%DIST%\" >nul
 copy /y "config.example.toml" "%DIST%\" >nul
 copy /y "README.md" "%DIST%\" >nul
 copy /y "CHANGELOG.md" "%DIST%\" >nul
+copy /y "windows\install-service.bat" "%DIST%\" >nul
+copy /y "windows\uninstall-service.bat" "%DIST%\" >nul
 
 rem Zip only the program files, never a config.toml / tls / log that may exist in dist from testing.
 set "STAGE=%TEMP%\rtmp-relay-pack\rtmp-relay"
@@ -28,6 +30,8 @@ copy /y "%DIST%\rtmp-relay.exe" "%STAGE%\" >nul
 copy /y "%DIST%\config.example.toml" "%STAGE%\" >nul
 copy /y "%DIST%\README.md" "%STAGE%\" >nul
 copy /y "%DIST%\CHANGELOG.md" "%STAGE%\" >nul
+copy /y "%DIST%\install-service.bat" "%STAGE%\" >nul
+copy /y "%DIST%\uninstall-service.bat" "%STAGE%\" >nul
 powershell -NoProfile -Command "Compress-Archive -Force -Path '%STAGE%' -DestinationPath 'dist\rtmp-relay-portable.zip'"
 rmdir /s /q "%TEMP%\rtmp-relay-pack"
 

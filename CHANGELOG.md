@@ -3,6 +3,19 @@
 Versioning is `MAJOR.MINOR.PATCH`. While the project is in early development it stays at `0.0.x`,
 where `x` is the number of change sets since the project started.
 
+## 0.0.18 — 2026-12-05
+### Added
+- **Windows service**: `rtmp-relay.exe install` installs and starts the "RTMP Relay" service, which starts
+  automatically with Windows (delayed start) and restarts itself on failure. Works on Windows Server.
+  Also `uninstall`, `start`, `stop`, `status`, and `help`.
+- `install-service.bat` / `uninstall-service.bat` in the release package (they ask for administrator rights).
+- The service runs as the low-privilege **Local Service** account; install grants it write access to the data folder
+  and adds a Windows Firewall rule for the program.
+- As a service, the log goes to `rtmp-relay.log` in the data folder (rotated at 20 MB).
+### Changed
+- Clean shutdown when Windows stops the service (open connections get up to 5 seconds).
+- Running `rtmp-relay.exe` with no arguments, or with a config path, works exactly as before.
+
 ## 0.0.17 — 2026-11-21
 ### Added
 - Automatic Windows builds on GitHub: when the version changes on `main`, GitHub Actions builds rtmp-relay and

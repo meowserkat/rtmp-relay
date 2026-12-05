@@ -13,3 +13,5 @@
 
 # Player script downloaded at build time
 /static/vendor/
+/rtmp-relay.log
+/rtmp-relay.log.*
