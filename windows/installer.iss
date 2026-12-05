@@ -93,7 +93,7 @@ begin
   if WizardSilent and (not FileExists(ConfigFile)) and (Length(PasswordParam) < 8) then
   begin
     Log('First install in silent mode needs /ADMINPASSWORD= with at least 8 characters.');
-    MsgBox('A first install in silent mode needs /ADMINPASSWORD=<password> (at least 8 characters).', mbError, MB_OK);
+    SuppressibleMsgBox('A first install in silent mode needs /ADMINPASSWORD=<password> (at least 8 characters).', mbError, MB_OK, IDOK);
     Result := False;
   end;
 end;
@@ -174,12 +174,15 @@ begin
   LogFile := DataDir + '\install.log';
   Code := RunRelay('install "' + ConfigFile + '"', LogFile);
   Log('rtmp-relay install exit code: ' + IntToStr(Code));
+  if (Code = 0) and LoadStringFromFile(LogFile, Output) then
+    Log('rtmp-relay install output: ' + String(Output));
   if Code <> 0 then
   begin
     if not LoadStringFromFile(LogFile, Output) then
       Output := '(no output)';
-    MsgBox('The RTMP Relay service could not be installed or started:' + #13#10#13#10 + String(Output) + #13#10 +
-      'Details: ' + LogFile, mbError, MB_OK);
+    Log('rtmp-relay install output: ' + String(Output));
+    SuppressibleMsgBox('The RTMP Relay service could not be installed or started:' + #13#10#13#10 + String(Output) + #13#10 +
+      'Details: ' + LogFile, mbError, MB_OK, IDOK);
   end;
 end;
 
