@@ -90,8 +90,8 @@ fn parse(b: &[u8]) -> Pp {
     Pp::Done(end + 2, addr)
 }
 
-/// Peers allowed to tell us the real client address: this machine and private LAN ranges.
-fn trusted(ip: IpAddr) -> bool {
+/// This machine and private LAN ranges: the only peers allowed to tell us the real client address.
+pub fn is_local(ip: IpAddr) -> bool {
     match ip.to_canonical() {
         IpAddr::V4(v) => v.is_loopback() || v.is_private(),
         IpAddr::V6(v) => v.is_loopback() || (v.segments()[0] & 0xfe00) == 0xfc00,
@@ -125,7 +125,7 @@ pub async fn resolve_peer(enabled: bool, s: &mut TcpStream, peer: SocketAddr) ->
                     let mut skip = vec![0u8; len];
                     s.read_exact(&mut skip).await?;
                     return Ok(match addr {
-                        Some(a) if enabled && trusted(peer.ip()) => a,
+                        Some(a) if enabled && is_local(peer.ip()) => a,
                         Some(_) if !enabled => {
                             tracing::warn!(
                                 "received a PROXY protocol header from {peer} but 'Accept PROXY protocol' is off; \

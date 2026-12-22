@@ -3,6 +3,44 @@
 Versioning is `MAJOR.MINOR.PATCH`. While the project is in early development it stays at `0.0.x`,
 where `x` is the number of change sets since the project started.
 
+## 0.0.20 — 2026-12-22
+Bug, security and performance review, a simpler installer and new instructions. Existing settings keep working.
+### Security
+- **New key** now disconnects whoever is streaming with the old key. Before, they stayed connected.
+- Adding an address to the blacklist also disconnects its stream, not only its viewers.
+- Changing the viewer password disconnects current viewers until they enter the new one.
+- Requests to the admin panel from other sites or ports are refused, and its pages can only load content from this
+  server. The player no longer falls back to a public CDN.
+- Sign-in: passwords are checked two at a time, so a flood of attempts can't slow down the stream; a faked
+  `X-Forwarded-For` header no longer avoids the lockout; one IPv6 network counts as one address.
+- RTMP: stream key guesses sent in one go stop at the first wrong one, a connection may send 256 KB before it has a valid
+  key, and one internet address may hold 16 connections (512 on the web ports).
+- The build uses fixed dependency versions (`Cargo.lock`) and a player stored in the repository, instead of downloading
+  whatever is current. The unmaintained `rustls-pemfile` is gone.
+- Installer: no log file with the silent-install password unless asked for, and a settings folder that someone else
+  created beforehand is taken over.
+### Fixed
+- **Clear log** could not empty the log file on Windows. It now also deletes the older `viewers.log.1`.
+- A viewer whose connection had stalled could not be kicked or blocked, and stayed connected with the broadcast off.
+  Stalled connections are now also closed after 30 seconds.
+- After a viewer password change, open viewer pages kept sending the old one and got locked out for 15 minutes. The same
+  happened to OBS after **New key**.
+- A stream could stay "live" with nobody streaming, until a restart, after certain broken connections. Two encoders
+  connecting at the same moment could both get in.
+- The picture broke when the resolution changed mid-stream, and after 49 days of non-stop streaming.
+- `rtmp-relay.log` is now also limited to 20 MB while the service keeps running, not only when it starts.
+- Settings: impossible addresses and double-used ports are refused. A wrong admin address used to stop the server from
+  starting again. A failed save of `config.toml` is reported.
+### Changed
+- **Installer:** asks only for the admin password, then installs and offers to open the admin panel. Adds a Start menu
+  link to the panel. Updating waits for Windows to finish removing the old service.
+- **Memory:** viewers share one copy of the video. In a test with 60 viewers on slow connections, memory use fell from
+  351 MB to 27 MB.
+- A new install's `main` stream starts unpublished, like other new streams. It is still on the main feed.
+- **Downloads:** one link always gives the newest installer. Releases include checksums.
+- The README is a short step-by-step guide; everything else moved to `ADVANCED.md`.
+- Every build runs the unit tests and an upgrade from 0.0.19 on Windows.
+
 ## 0.0.19 — 2026-12-05
 ### Added
 - **Windows installer** `rtmp-relay-setup.exe` (published with each release): installs to Program Files, asks for

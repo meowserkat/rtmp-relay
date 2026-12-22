@@ -11,7 +11,7 @@
 /offline-image.*
 /logo.*
 
-# Player script downloaded at build time
+# Player script downloaded at build time by versions before 0.0.20
 /static/vendor/
 /rtmp-relay.log
 /rtmp-relay.log.*

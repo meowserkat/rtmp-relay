@@ -205,27 +205,58 @@ pub fn sniff_image(b: &[u8]) -> Option<(&'static str, &'static str)> {
     }
 }
 
+/// Secrets (stream keys, viewer passwords) replaced since startup. They no longer work, but someone still using
+/// one is not guessing, so they don't count towards a lockout.
+#[derive(Default)]
+pub struct Retired(Mutex<VecDeque<String>>);
+
+impl Retired {
+    pub fn add(&self, secret: String) {
+        let mut q = self.0.lock();
+        q.push_front(secret);
+        q.truncate(20);
+    }
+    pub fn contains(&self, secret: &str) -> bool {
+        self.0.lock().iter().any(|s| ct_eq(s, secret))
+    }
+}
+
 fn load_offline_image(path: &Option<String>) -> Option<OfflineImage> {
     let data = std::fs::read(path.as_ref()?).ok()?;
     let (mime, _) = sniff_image(&data)?;
     Some(OfflineImage { mime, data: data.into(), version: Utc::now().timestamp_millis() })
 }
 
-/// One audio (8) or video (9) FLV tag body, exactly as received over RTMP.
+/// One audio (8) or video (9) packet from OBS, ready to send: every viewer shares the same bytes.
 pub struct MediaTag {
     pub kind: u8,
     pub ts: u32,
-    pub data: Bytes,
+    /// Payload followed by the FLV "previous tag size" trailer (see `flv_body`).
+    pub body: Bytes,
     pub keyframe: bool,
     /// Unique per publish session, so viewers resync when OBS reconnects.
     pub session: u64,
+    /// `SeqHeaders::generation` when this arrived, so viewers notice a codec change mid-stream.
+    pub generation: u64,
 }
 
 #[derive(Default)]
 pub struct SeqHeaders {
     pub video: Option<Bytes>,
     pub audio: Option<Bytes>,
+    /// Goes up whenever one of the two changes.
     pub generation: u64,
+}
+
+impl SeqHeaders {
+    /// Some encoders repeat identical headers before every keyframe; only a real change counts.
+    fn set(&mut self, kind: u8, data: Bytes) {
+        let slot = if kind == 9 { &mut self.video } else { &mut self.audio };
+        if slot.as_ref() != Some(&data) {
+            *slot = Some(data);
+            self.generation += 1;
+        }
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -240,18 +271,24 @@ pub struct PublisherInfo {
     pub video_codec_ok: bool,
 }
 
+struct Publisher {
+    info: PublisherInfo,
+    session: u64,
+    /// Notified to disconnect this publisher. Belongs to the publisher, not the stream, so a late kick
+    /// can't hit whoever connects next.
+    kick: Arc<Notify>,
+}
+
 /// Live state of one inbound stream.
 pub struct Channel {
     pub name: String,
     pub media_tx: broadcast::Sender<Arc<MediaTag>>,
     pub seq: Mutex<SeqHeaders>,
-    pub publisher: Mutex<Option<PublisherInfo>>,
-    pub session: AtomicU64,
+    publisher: Mutex<Option<Publisher>>,
+    session: AtomicU64,
     pub bytes_in: AtomicU64,
     pub last_bytes_in: AtomicU64,
     pub in_kbps: Mutex<f64>,
-    /// Notified to disconnect the current publisher.
-    pub kick_publisher: Notify,
 }
 
 impl Channel {
@@ -266,7 +303,6 @@ impl Channel {
             bytes_in: AtomicU64::new(0),
             last_bytes_in: AtomicU64::new(0),
             in_kbps: Mutex::new(0.0),
-            kick_publisher: Notify::new(),
         })
     }
 
@@ -274,7 +310,17 @@ impl Channel {
         self.publisher.lock().is_some()
     }
 
-    pub fn publisher_started(&self, ip: IpAddr, session: u64) {
+    pub fn publisher_info(&self) -> Option<PublisherInfo> {
+        self.publisher.lock().as_ref().map(|p| p.info.clone())
+    }
+
+    /// Become the publisher of this stream. None if it already has one. Returns the handle that is notified
+    /// when the publisher should be disconnected.
+    pub fn start_publisher(&self, ip: IpAddr, session: u64) -> Option<Arc<Notify>> {
+        let mut publisher = self.publisher.lock();
+        if publisher.is_some() {
+            return None;
+        }
         self.session.store(session, Ordering::Relaxed);
         {
             let mut s = self.seq.lock();
@@ -282,19 +328,41 @@ impl Channel {
             s.audio = None;
             s.generation += 1;
         }
-        *self.publisher.lock() = Some(PublisherInfo {
-            ip: ip.to_string(),
-            since: Utc::now(),
-            width: None,
-            height: None,
-            fps: None,
-            encoder_kbps: None,
-            video_codec_ok: true,
+        let kick = Arc::new(Notify::new());
+        *publisher = Some(Publisher {
+            info: PublisherInfo {
+                ip: ip.to_string(),
+                since: Utc::now(),
+                width: None,
+                height: None,
+                fps: None,
+                encoder_kbps: None,
+                video_codec_ok: true,
+            },
+            session,
+            kick: kick.clone(),
         });
+        Some(kick)
     }
 
-    pub fn publisher_ended(&self) {
-        *self.publisher.lock() = None;
+    pub fn end_publisher(&self, session: u64) {
+        let mut p = self.publisher.lock();
+        if p.as_ref().is_some_and(|p| p.session == session) {
+            *p = None;
+        }
+    }
+
+    pub fn update_publisher(&self, f: impl FnOnce(&mut PublisherInfo)) {
+        if let Some(p) = self.publisher.lock().as_mut() {
+            f(&mut p.info);
+        }
+    }
+
+    /// Disconnect the current publisher, if there is one.
+    pub fn kick_publisher(&self) {
+        if let Some(p) = self.publisher.lock().as_ref() {
+            p.kick.notify_one();
+        }
     }
 
     /// Called for every audio/video packet from OBS.
@@ -307,33 +375,28 @@ impl Channel {
         if kind == 9 {
             if b0 & 0x80 != 0 || b0 & 0x0f != 7 {
                 // Enhanced-RTMP (HEVC/AV1) or non-AVC codec: not playable via FLV in browsers.
-                if let Some(p) = self.publisher.lock().as_mut() {
-                    p.video_codec_ok = false;
-                }
+                self.update_publisher(|p| p.video_codec_ok = false);
                 return;
             }
             keyframe = b0 >> 4 == 1;
             if data.len() > 1 && data[1] == 0 {
-                let mut s = self.seq.lock();
-                s.video = Some(data);
-                s.generation += 1;
+                self.seq.lock().set(kind, data);
                 return;
             }
         } else if kind == 8 && b0 >> 4 == 10 && data.len() > 1 && data[1] == 0 {
-            let mut s = self.seq.lock();
-            s.audio = Some(data);
-            s.generation += 1;
+            self.seq.lock().set(kind, data);
             return;
         }
-        if !forward {
+        if !forward || self.media_tx.receiver_count() == 0 {
             return;
         }
         let _ = self.media_tx.send(Arc::new(MediaTag {
             kind,
             ts,
-            data,
+            body: flv_body(&data),
             keyframe,
             session: self.session.load(Ordering::Relaxed),
+            generation: self.seq.lock().generation,
         }));
     }
 }
@@ -402,6 +465,8 @@ pub struct AppState {
     next_viewer_id: AtomicU64,
     pub recent_log: Mutex<VecDeque<LogEntry>>,
     log_file: Mutex<LogFile>,
+    /// Held while writing config.toml, so two saves at once can't mix.
+    save_lock: Mutex<()>,
     acl: RwLock<Acl>,
     /// Last time a "denied" line was logged per IP (so a blocked client retrying can't flood the log).
     deny_logged: Mutex<HashMap<IpAddr, Instant>>,
@@ -415,6 +480,8 @@ pub struct AppState {
     pub viewer_limiter: crate::auth::Auth,
     /// Lockout after repeated wrong RTMP stream keys.
     pub publish_limiter: crate::auth::Auth,
+    pub retired_keys: Retired,
+    pub retired_viewer_passwords: Retired,
     pub offline: RwLock<Option<OfflineImage>>,
     pub logo: RwLock<Option<OfflineImage>>,
 }
@@ -451,6 +518,7 @@ impl AppState {
             next_viewer_id: AtomicU64::new(1),
             recent_log: Mutex::new(VecDeque::new()),
             log_file: Mutex::new(log_file),
+            save_lock: Mutex::new(()),
             acl: RwLock::new(acl),
             deny_logged: Mutex::new(HashMap::new()),
             viewer_epoch,
@@ -460,6 +528,8 @@ impl AppState {
             auth: Default::default(),
             viewer_limiter: Default::default(),
             publish_limiter: Default::default(),
+            retired_keys: Default::default(),
+            retired_viewer_passwords: Default::default(),
             offline: RwLock::new(offline),
             logo: RwLock::new(logo),
         })
@@ -477,6 +547,7 @@ impl AppState {
     /// Write config.toml atomically (temp file + rename), so a crash or power loss mid-save
     /// can't leave a half-written config behind.
     pub fn save_config(&self) -> anyhow::Result<()> {
+        let _saving = self.save_lock.lock();
         let text = toml::to_string_pretty(&*self.cfg.read())?;
         write_atomic(&self.config_path, text.as_bytes())?;
         Ok(())
@@ -549,7 +620,8 @@ impl AppState {
         !a.whitelist_enabled || a.whitelist.iter().any(|n| n.contains(&ip))
     }
 
-    /// Re-read the whitelist/blacklist from the config, then disconnect live viewers it no longer allows.
+    /// Re-read the whitelist/blacklist from the config, then disconnect live viewers and publishers it no
+    /// longer allows.
     /// Call after any change to the lists.
     pub fn enforce_acl(&self) {
         let acl = Acl::from_config(&self.cfg.read());
@@ -558,6 +630,13 @@ impl AppState {
         for v in viewers.values() {
             if !self.ip_allowed(v.ip) {
                 v.kick.notify_one();
+            }
+        }
+        drop(viewers);
+        for ch in self.channels.read().values() {
+            let ip = ch.publisher_info().and_then(|p| p.ip.parse::<IpAddr>().ok());
+            if ip.is_some_and(|ip| self.is_blacklisted(ip)) {
+                ch.kick_publisher();
             }
         }
     }
@@ -649,6 +728,9 @@ impl AppState {
         duration_secs: Option<i64>,
         detail: Option<String>,
     ) {
+        // Details can hold text sent by strangers (e.g. an RTMP app name): keep it to one short line, so it can't
+        // forge log entries.
+        let detail = detail.map(|d| d.chars().map(|c| if c.is_control() { ' ' } else { c }).take(300).collect::<String>());
         let e = LogEntry {
             time: Local::now(),
             event: event.into(),
@@ -670,17 +752,22 @@ impl AppState {
 
 pub const FLV_HEADER: [u8; 13] = [b'F', b'L', b'V', 1, 0x05, 0, 0, 0, 9, 0, 0, 0, 0];
 
-/// Wrap an RTMP audio/video payload as an FLV tag (+ PreviousTagSize).
-pub fn flv_tag(kind: u8, ts: u32, data: &[u8]) -> Bytes {
-    let len = data.len();
-    let mut v = Vec::with_capacity(15 + len);
-    v.push(kind);
-    v.extend_from_slice(&(len as u32).to_be_bytes()[1..]);
-    v.extend_from_slice(&(ts & 0x00FF_FFFF).to_be_bytes()[1..]);
-    v.push((ts >> 24) as u8);
-    v.extend_from_slice(&[0, 0, 0]);
+/// Size of an FLV tag header.
+const FLV_TAG_HEADER: usize = 11;
+
+/// The part of an FLV tag that is different for every viewer (each has its own timeline).
+/// `body_len` is the length of the matching `flv_body`.
+pub fn flv_tag_header(kind: u8, ts: u32, body_len: usize) -> Bytes {
+    let len = ((body_len - 4) as u32).to_be_bytes();
+    let t = ts.to_be_bytes();
+    Bytes::copy_from_slice(&[kind, len[1], len[2], len[3], t[1], t[2], t[3], t[0], 0, 0, 0])
+}
+
+/// The part of an FLV tag all viewers share: the RTMP payload plus the PreviousTagSize trailer.
+pub fn flv_body(data: &[u8]) -> Bytes {
+    let mut v = Vec::with_capacity(data.len() + 4);
     v.extend_from_slice(data);
-    v.extend_from_slice(&((11 + len) as u32).to_be_bytes());
+    v.extend_from_slice(&((FLV_TAG_HEADER + data.len()) as u32).to_be_bytes());
     v.into()
 }
 
@@ -697,53 +784,155 @@ pub fn write_atomic(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> 
     std::fs::rename(&tmp, path)
 }
 
-/// viewers.log, rotated to viewers.log.1 when it passes MAX_LOG_BYTES so it can't fill the disk.
+/// A log file, renamed to <name>.1 when it passes MAX_LOG_BYTES so it can't fill the disk.
+/// Used for viewers.log and, when running as a service, rtmp-relay.log.
 pub struct LogFile {
     path: PathBuf,
     file: Option<File>,
-    writes: u32,
+    len: u64,
 }
 
 const MAX_LOG_BYTES: u64 = 20 * 1024 * 1024;
 
 impl LogFile {
-    fn open(path: &str) -> Self {
-        let path = PathBuf::from(path);
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(|e| tracing::warn!("cannot open viewer log {}: {e}", path.display()))
-            .ok();
-        Self { path, file, writes: 0 }
+    pub fn open(path: impl Into<PathBuf>) -> Self {
+        let mut f = Self { path: path.into(), file: None, len: 0 };
+        if let Err(e) = f.reopen() {
+            tracing::warn!("cannot open log file {}: {e}", f.path.display());
+        }
+        f
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.file.is_some()
+    }
+
+    fn reopen(&mut self) -> std::io::Result<()> {
+        let f = OpenOptions::new().create(true).append(true).open(&self.path)?;
+        self.len = f.metadata()?.len();
+        self.file = Some(f);
+        Ok(())
+    }
+
+    fn old_path(&self) -> PathBuf {
+        let mut old = self.path.as_os_str().to_owned();
+        old.push(".1");
+        old.into()
     }
 
     fn write_line(&mut self, line: &str) {
-        let Some(f) = self.file.as_mut() else { return };
-        let _ = writeln!(f, "{line}");
-        self.writes += 1;
-        if self.writes >= 500 {
-            self.writes = 0;
-            if f.metadata().map(|m| m.len() > MAX_LOG_BYTES).unwrap_or(false) {
-                self.rotate();
-            }
-        }
+        let _ = self.write_all(format!("{line}\n").as_bytes());
     }
 
     fn rotate(&mut self) {
         self.file = None; // close before renaming (required on Windows)
-        let mut old = self.path.as_os_str().to_owned();
-        old.push(".1");
+        let old = self.old_path();
         let _ = std::fs::remove_file(&old);
         let _ = std::fs::rename(&self.path, &old);
-        let path = self.path.to_string_lossy().into_owned();
-        *self = Self::open(&path);
+        let _ = self.reopen();
+        if self.len > MAX_LOG_BYTES {
+            self.len = 0; // the rename failed (file in use?): try again after another MAX_LOG_BYTES
+        }
     }
 
+    /// Empty the log, including the rotated older part.
     fn clear(&mut self) -> std::io::Result<()> {
-        if let Some(f) = self.file.as_mut() {
-            f.set_len(0)?;
+        // Windows does not allow truncating a file opened for appending, so close it and create it anew.
+        self.file = None;
+        let emptied = File::create(&self.path).map(|_| ());
+        let _ = std::fs::remove_file(self.old_path());
+        self.reopen()?;
+        emptied
+    }
+}
+
+impl Write for LogFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.len > MAX_LOG_BYTES {
+            self.rotate();
         }
-        Ok(())
+        let Some(f) = self.file.as_mut() else { return Ok(buf.len()) };
+        let n = f.write(buf)?;
+        self.len += n as u64;
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.as_mut().map_or(Ok(()), |f| f.flush())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("rtmp-relay-test-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn log_can_be_cleared_and_rotated() {
+        let dir = temp_dir("log");
+        let path = dir.join("viewers.log");
+        let mut log = LogFile::open(&path);
+        log.write_line("one");
+        log.clear().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+        log.write_line("two");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "two\n");
+        log.len = MAX_LOG_BYTES + 1;
+        log.write_line("three");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "three\n");
+        assert_eq!(std::fs::read_to_string(dir.join("viewers.log.1")).unwrap(), "two\n");
+        log.clear().unwrap();
+        assert!(!dir.join("viewers.log.1").exists());
+        drop(log);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn one_publisher_at_a_time() {
+        let ch = Channel::new("main");
+        let ip: IpAddr = "203.0.113.5".parse().unwrap();
+        ch.kick_publisher(); // nobody connected: must not affect the next publisher
+        assert!(ch.start_publisher(ip, 1).is_some());
+        assert!(ch.start_publisher(ip, 2).is_none());
+        ch.end_publisher(2); // not the current publisher
+        assert!(ch.is_live());
+        ch.end_publisher(1);
+        assert!(!ch.is_live());
+        assert!(ch.start_publisher(ip, 3).is_some());
+    }
+
+    #[test]
+    fn repeated_codec_headers_are_not_a_change() {
+        let mut s = SeqHeaders::default();
+        s.set(9, Bytes::from_static(b"a"));
+        s.set(9, Bytes::from_static(b"a"));
+        assert_eq!(s.generation, 1);
+        s.set(9, Bytes::from_static(b"b"));
+        s.set(8, Bytes::from_static(b"a"));
+        assert_eq!(s.generation, 3);
+    }
+
+    #[test]
+    fn flv_tag_layout() {
+        let body = flv_body(b"abc");
+        assert_eq!(&body[..], b"abc\x00\x00\x00\x0e");
+        let h = flv_tag_header(9, 0x0102_0304, body.len());
+        assert_eq!(&h[..], [9, 0, 0, 3, 2, 3, 4, 1, 0, 0, 0]);
+    }
+
+    #[test]
+    fn config_from_older_versions_loads() {
+        let c: Config = toml::from_str(
+            "rtmp_bind = \"0.0.0.0:1935\"\nstream_key = \"abc\"\n[[streams]]\nname = \"main\"\nkey = \"k\"\n",
+        )
+        .unwrap();
+        assert!(c.streams[0].published); // older files without the setting stay published
+        assert!(!c.show_stream_picker);
+        let again: Config = toml::from_str(&toml::to_string_pretty(&c).unwrap()).unwrap();
+        assert_eq!(again.streams[0].key, "k");
     }
 }

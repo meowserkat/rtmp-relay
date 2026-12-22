@@ -51,12 +51,12 @@
   <div id="streams" class="streams hidden"></div>
   <div id="footerText" class="footer-text hidden"></div>
 </div>
-<!-- Video player: served by this server (embedded in the .exe); CDN only as a fallback. -->
+<!-- Video player: served by this server (built into the .exe). -->
 <script src="mpegts.min.js"></script>
-<script>window.mpegts || document.write('<script src="https://cdn.jsdelivr.net/npm/mpegts.js@1.8.0/dist/mpegts.min.js"><\/script>')</script>
 <script>
 const $ = id => document.getElementById(id);
 const video = $('video');
+const esc = s => String(s).replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
 let player = null, playingUrl = null, imgVersion = null;
 // null = follow the main (program) feed; otherwise a stream name
 let selected = new URLSearchParams(location.search).get('stream') || null;
@@ -117,16 +117,27 @@ function renderStreams(s) {
   box.classList.toggle('hidden', !s.picker);
   if (!s.picker) return;
   const chip = (label, name, live, n) =>
-    `<button class="chip ${selected === name ? 'sel' : ''} ${live ? 'live' : ''}" data-name="${name ?? ''}">
+    `<button class="chip ${selected === name ? 'sel' : ''} ${live ? 'live' : ''}" data-name="${esc(name ?? '')}">
       <span class="dot"></span>${label}${n != null ? ` <span class="n">${n}</span>` : ''}</button>`;
   box.innerHTML = chip('Main feed', null, s.program_live, null) +
-    s.streams.map(x => chip(x.name.replace(/[<>&"]/g, ''), x.name, x.live, x.viewers)).join('');
+    s.streams.map(x => chip(esc(x.name), x.name, x.live, x.viewers)).join('');
   box.querySelectorAll('button').forEach(b => b.onclick = () => select(b.dataset.name || null));
 }
 
+let polling = false;
 async function poll() {
+  if (polling) return;   // the last one is still waiting for an answer
+  polling = true;
   try {
-    const s = await (await fetch('status', { cache: 'no-store' })).json();
+    const r = await fetch('status', { cache: 'no-store' });
+    if (!r.ok) {
+      // 401: the viewer password was changed. 403: blocked. 429: too many wrong passwords.
+      stop();
+      show(r.status === 401 ? 'A password is needed. Reload this page to enter it.' : (await r.text()).slice(0, 200) || 'Not available');
+      if (r.status === 401) clearInterval(pollTimer);
+      return;
+    }
+    const s = await r.json();
     imgVersion = s.offline_image ?? null;
     $('brand').classList.toggle('hidden', s.logo == null);
     if (s.logo != null) { const src = 'logo?v=' + s.logo; if ($('logo').getAttribute('src') !== src) $('logo').src = src; }
@@ -150,9 +161,10 @@ async function poll() {
     else if (!player || playingUrl !== streamUrl()) { show('Connecting…'); start(); }
     else if (!video.paused && video.readyState > 2) { hide(); }
   } catch (e) { show('Connection lost — retrying…'); }
+  finally { polling = false; }
 }
+const pollTimer = setInterval(poll, 3000);
 poll();
-setInterval(poll, 3000);
 </script>
 </body>
 </html>

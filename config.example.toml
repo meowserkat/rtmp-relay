@@ -30,7 +30,7 @@ https = true
 # auto-generated self-signed certificate stored in ./tls/ (browsers will warn).
 # tls_cert = "C:/certs/fullchain.pem"
 # tls_key  = "C:/certs/privkey.pem"
-# Extra names/IPs for the self-signed cert. Delete the ./tls folder after changing this.
+# Extra names/IPs for the self-signed cert. A new one is made after a restart.
 tls_hostnames = ["192.168.1.50", "stream.example.com"]
 
 # offline_image = "offline-image.png"   # set automatically when you upload from the admin panel
@@ -39,7 +39,7 @@ tls_hostnames = ["192.168.1.50", "stream.example.com"]
 [[streams]]
 name = "main"
 key = "change-me-to-something-long"
-published = true
+published = false
 
 [[streams]]
 name = "cam2"

@@ -10,9 +10,13 @@ use rml_rtmp::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
+    sync::Notify,
 };
 
-use crate::state::{AppState, BroadcastState, Channel};
+use crate::{
+    limits::IpSlots,
+    state::{AppState, BroadcastState, Channel},
+};
 
 /// The RTMP handshake must finish within this time.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -23,9 +27,14 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Maximum simultaneous RTMP connections (publishers plus not-yet-authenticated ones).
 const MAX_RTMP_CONNECTIONS: usize = 256;
+/// ... and from one internet address, so a single client can't use them all up.
+const MAX_RTMP_PER_IP: usize = 16;
+/// Signing in takes a few hundred bytes. More than this without a valid stream key is not an encoder.
+const MAX_BYTES_BEFORE_PUBLISH: usize = 256 * 1024;
 
 pub async fn accept_loop(state: Arc<AppState>, listener: TcpListener) {
     let slots = Arc::new(tokio::sync::Semaphore::new(MAX_RTMP_CONNECTIONS));
+    let per_ip = IpSlots::new(MAX_RTMP_PER_IP);
     loop {
         match listener.accept().await {
             Ok((sock, addr)) => {
@@ -33,9 +42,9 @@ pub async fn accept_loop(state: Arc<AppState>, listener: TcpListener) {
                     tracing::warn!("rtmp: {MAX_RTMP_CONNECTIONS} connections open, refusing {addr}");
                     continue;
                 };
-                let st = state.clone();
+                let (st, per_ip) = (state.clone(), per_ip.clone());
                 tokio::spawn(async move {
-                    if let Err(e) = handle(st, sock, addr).await {
+                    if let Err(e) = handle(st, sock, addr, per_ip).await {
                         tracing::warn!("rtmp {addr}: {e}");
                     }
                     drop(permit);
@@ -52,11 +61,29 @@ pub async fn accept_loop(state: Arc<AppState>, listener: TcpListener) {
 struct Conn {
     ip: IpAddr,
     /// Set once a publish is accepted.
-    channel: Option<Arc<Channel>>,
+    publishing: Option<Publishing>,
     close: bool,
 }
 
-async fn handle(state: Arc<AppState>, mut sock: TcpStream, addr: SocketAddr) -> anyhow::Result<()> {
+/// An accepted publish. Dropping it frees the stream for the next publisher, whichever way the connection
+/// ended (including a panic in the RTMP library, which would otherwise leave the stream "live" forever).
+struct Publishing {
+    state: Arc<AppState>,
+    ch: Arc<Channel>,
+    ip: IpAddr,
+    session: u64,
+    kick: Arc<Notify>,
+}
+
+impl Drop for Publishing {
+    fn drop(&mut self) {
+        self.ch.end_publisher(self.session);
+        self.state.log("publish_end", &self.ip.to_string(), None, None, None, Some(format!("stream {}", self.ch.name)));
+        self.state.bump_routing();
+    }
+}
+
+async fn handle(state: Arc<AppState>, mut sock: TcpStream, addr: SocketAddr, per_ip: IpSlots) -> anyhow::Result<()> {
     let use_pp = state.cfg.read().proxy_protocol;
     let addr = crate::proxy::resolve_peer(use_pp, &mut sock, addr).await?;
     let ip = addr.ip().to_canonical();
@@ -71,6 +98,10 @@ async fn handle(state: Arc<AppState>, mut sock: TcpStream, addr: SocketAddr) -> 
     if state.status() == BroadcastState::Off {
         return Ok(());
     }
+    let Some(_slot) = per_ip.acquire(ip) else {
+        state.log_denied(ip, None, format!("rtmp: more than {MAX_RTMP_PER_IP} connections from this address"));
+        return Ok(());
+    };
     sock.set_nodelay(true)?;
 
     // --- RTMP handshake ---
@@ -102,63 +133,55 @@ async fn handle(state: Arc<AppState>, mut sock: TcpStream, addr: SocketAddr) -> 
 
     let (mut session, initial) =
         ServerSession::new(ServerSessionConfig::new()).map_err(|e| anyhow!("session: {e:?}"))?;
-    let mut ctx = Conn { ip, channel: None, close: false };
+    let mut ctx = Conn { ip, publishing: None, close: false };
+    let mut before_publish = remaining.len();
 
-    let result = async {
-        process(&state, &mut session, &mut sock, initial, &mut ctx).await?;
-        if !remaining.is_empty() {
-            let r = session.handle_input(&remaining).map_err(|e| anyhow!("{e:?}"))?;
-            process(&state, &mut session, &mut sock, r, &mut ctx).await?;
-        }
-        let mut status_rx = state.status_tx.subscribe();
-        while !ctx.close {
-            let ch = ctx.channel.clone();
-            // Publishers: idle cutoff. Others: must start publishing before the deadline.
-            let wait = if ch.is_some() { IDLE_TIMEOUT } else { PUBLISH_DEADLINE.saturating_sub(started.elapsed()) };
-            tokio::select! {
-                _ = tokio::time::sleep(wait) => {
-                    tracing::info!("rtmp {ip}: {}", if ch.is_some() { "publisher idle, disconnecting" } else { "did not publish in time, disconnecting" });
-                    break;
-                }
-                r = sock.read(&mut buf) => {
-                    let n = r?;
-                    if n == 0 { break; }
-                    state.bytes_in.fetch_add(n as u64, Ordering::Relaxed);
-                    if let Some(ch) = &ch { ch.bytes_in.fetch_add(n as u64, Ordering::Relaxed); }
-                    let res = session.handle_input(&buf[..n]).map_err(|e| anyhow!("{e:?}"))?;
-                    process(&state, &mut session, &mut sock, res, &mut ctx).await?;
-                }
-                r = status_rx.changed() => {
-                    if r.is_err() || *status_rx.borrow_and_update() == BroadcastState::Off {
-                        break; // broadcast switched off: drop the publisher
+    process(&state, &mut session, &mut sock, initial, &mut ctx).await?;
+    if !remaining.is_empty() {
+        let r = session.handle_input(&remaining).map_err(|e| anyhow!("{e:?}"))?;
+        process(&state, &mut session, &mut sock, r, &mut ctx).await?;
+    }
+    let mut status_rx = state.status_tx.subscribe();
+    while !ctx.close {
+        let live = ctx.publishing.as_ref().map(|p| (p.ch.clone(), p.kick.clone()));
+        // Publishers: idle cutoff. Others: must start publishing before the deadline.
+        let wait = if live.is_some() { IDLE_TIMEOUT } else { PUBLISH_DEADLINE.saturating_sub(started.elapsed()) };
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {
+                tracing::info!("rtmp {ip}: {}", if live.is_some() { "publisher idle, disconnecting" } else { "did not publish in time, disconnecting" });
+                break;
+            }
+            r = sock.read(&mut buf) => {
+                let n = r?;
+                if n == 0 { break; }
+                state.bytes_in.fetch_add(n as u64, Ordering::Relaxed);
+                match &live {
+                    Some((ch, _)) => { ch.bytes_in.fetch_add(n as u64, Ordering::Relaxed); }
+                    None => {
+                        before_publish += n;
+                        if before_publish > MAX_BYTES_BEFORE_PUBLISH {
+                            return Err(anyhow!("sent too much data without a valid stream key"));
+                        }
                     }
                 }
-                _ = async {
-                    match &ch {
-                        Some(c) => c.kick_publisher.notified().await,
-                        None => std::future::pending::<()>().await,
-                    }
-                } => {
-                    state.log("publish_kick", &ip.to_string(), None, None, None,
-                        ch.as_ref().map(|c| format!("stream {}", c.name)));
-                    break;
+                let res = session.handle_input(&buf[..n]).map_err(|e| anyhow!("{e:?}"))?;
+                process(&state, &mut session, &mut sock, res, &mut ctx).await?;
+            }
+            // Broadcast switched off (checked at once, in case it happened while connecting): drop the publisher.
+            _ = async { status_rx.wait_for(|s| *s == BroadcastState::Off).await.is_ok() } => break,
+            _ = async {
+                match &live {
+                    Some((_, kick)) => kick.notified().await,
+                    None => std::future::pending::<()>().await,
                 }
+            } => {
+                state.log("publish_kick", &ip.to_string(), None, None, None,
+                    live.as_ref().map(|(c, _)| format!("stream {}", c.name)));
+                break;
             }
         }
-        anyhow::Ok(())
     }
-    .await;
-
-    if let Some(ch) = ctx.channel.take() {
-        end_publish(&state, &ch, ip);
-    }
-    result
-}
-
-fn end_publish(state: &AppState, ch: &Channel, ip: IpAddr) {
-    ch.publisher_ended();
-    state.log("publish_end", &ip.to_string(), None, None, None, Some(format!("stream {}", ch.name)));
-    state.bump_routing();
+    Ok(())
 }
 
 async fn process(
@@ -171,7 +194,14 @@ async fn process(
     let mut queue: VecDeque<ServerSessionResult> = results.into();
     while let Some(r) = queue.pop_front() {
         match r {
-            ServerSessionResult::OutboundResponse(packet) => sock.write_all(&packet.bytes).await?,
+            // A peer that stops reading must not hold the connection open.
+            ServerSessionResult::OutboundResponse(packet) => {
+                tokio::time::timeout(HANDSHAKE_TIMEOUT, sock.write_all(&packet.bytes))
+                    .await
+                    .map_err(|_| anyhow!("timed out sending a reply"))??
+            }
+            // Once rejected, ignore anything else in the same batch (e.g. more guesses at a stream key).
+            ServerSessionResult::RaisedEvent(_) if ctx.close => {}
             ServerSessionResult::RaisedEvent(ev) => queue.extend(on_event(state, session, ev, ctx)?),
             ServerSessionResult::UnhandleableMessageReceived(_) => {}
         }
@@ -202,34 +232,44 @@ fn on_event(
         ServerSessionEvent::PublishStreamRequested { request_id, stream_key, .. } => {
             let name = state.stream_for_key(&stream_key);
             // Count wrong keys per IP: 5 within 15 min locks the IP out of RTMP for 15 min.
-            match &name {
-                Some(_) => { state.publish_limiter.attempt(ctx.ip, true); }
-                None => {
-                    if let crate::auth::Check::LockedOut { secs } = state.publish_limiter.attempt(ctx.ip, false) {
+            // A key that was replaced a moment ago is refused but not counted: OBS keeps retrying with it, and
+            // would lock its own address out before anyone can paste in the new key.
+            let mut locked = false;
+            if name.is_some() || !state.retired_keys.contains(&stream_key) {
+                if let crate::auth::Check::LockedOut { secs } = state.publish_limiter.attempt(ctx.ip, name.is_some()) {
+                    locked = true;
+                    if name.is_none() {
                         state.log("publish_lockout", &ctx.ip.to_string(), None, None, None,
                             Some(format!("wrong stream keys, locked for {} min", secs / 60)));
                     }
                 }
             }
             let ch = name.as_deref().and_then(|n| state.channel(n));
+            let session_id = state.new_session_id();
             let why = match &ch {
+                _ if locked => Some("locked out after wrong stream keys"),
                 None => Some("unknown stream key"),
-                Some(c) if c.is_live() => Some("stream already has a publisher"),
+                _ if ctx.publishing.is_some() => Some("this connection is already publishing"),
                 _ if state.status() == BroadcastState::Off => Some("broadcast off"),
                 _ => None,
             };
-            match (why, ch) {
-                (None, Some(ch)) => {
-                    ch.publisher_started(ctx.ip, state.new_session_id());
+            // Checking for and becoming the publisher is one step, so two encoders can't both get in.
+            let accepted = match (&ch, why) {
+                (Some(c), None) => c.start_publisher(ctx.ip, session_id).map(|kick| (c.clone(), kick)),
+                _ => None,
+            };
+            match accepted {
+                Some((ch, kick)) => {
                     state.log("publish_start", &ctx.ip.to_string(), None, None, None,
                         Some(format!("stream {}", ch.name)));
-                    ctx.channel = Some(ch);
+                    ctx.publishing =
+                        Some(Publishing { state: state.clone(), ch, ip: ctx.ip, session: session_id, kick });
                     state.bump_routing();
                     session.accept_request(request_id).map_err(err)?
                 }
-                (why, _) => {
+                None => {
                     ctx.close = true;
-                    let why = why.unwrap_or("rejected");
+                    let why = why.unwrap_or("stream already has a publisher");
                     state.log("denied", &ctx.ip.to_string(), None, None, None, Some(format!("rtmp publish: {why}")));
                     session
                         .reject_request(request_id, "NetStream.Publish.BadName", why)
@@ -238,31 +278,29 @@ fn on_event(
             }
         }
         ServerSessionEvent::PublishStreamFinished { .. } => {
-            if let Some(ch) = ctx.channel.take() {
-                end_publish(state, &ch, ctx.ip);
-            }
+            ctx.publishing = None;
             vec![]
         }
         ServerSessionEvent::StreamMetadataChanged { metadata, .. } => {
-            if let Some(ch) = &ctx.channel {
-                if let Some(p) = ch.publisher.lock().as_mut() {
-                    p.width = metadata.video_width;
-                    p.height = metadata.video_height;
-                    p.fps = metadata.video_frame_rate;
-                    p.encoder_kbps = metadata.video_bitrate_kbps;
-                }
+            if let Some(p) = &ctx.publishing {
+                p.ch.update_publisher(|i| {
+                    i.width = metadata.video_width;
+                    i.height = metadata.video_height;
+                    i.fps = metadata.video_frame_rate;
+                    i.encoder_kbps = metadata.video_bitrate_kbps;
+                });
             }
             vec![]
         }
         ServerSessionEvent::VideoDataReceived { data, timestamp, .. } => {
-            if let Some(ch) = &ctx.channel {
-                ch.on_media(9, timestamp.value, data, state.status() == BroadcastState::On);
+            if let Some(p) = &ctx.publishing {
+                p.ch.on_media(9, timestamp.value, data, state.status() == BroadcastState::On);
             }
             vec![]
         }
         ServerSessionEvent::AudioDataReceived { data, timestamp, .. } => {
-            if let Some(ch) = &ctx.channel {
-                ch.on_media(8, timestamp.value, data, state.status() == BroadcastState::On);
+            if let Some(p) = &ctx.publishing {
+                p.ch.on_media(8, timestamp.value, data, state.status() == BroadcastState::On);
             }
             vec![]
         }

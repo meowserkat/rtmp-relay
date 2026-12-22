@@ -4,10 +4,13 @@ use std::{
     collections::HashMap,
     convert::Infallible,
     net::{IpAddr, SocketAddr},
+    pin::Pin,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
+    task::{Context, Poll},
+    time::Duration,
 };
 
 use axum::{
@@ -25,8 +28,8 @@ use parking_lot::RwLock;
 use rand::{distr::Alphanumeric, Rng};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::sync::{broadcast, mpsc, Notify};
-use tokio_stream::{wrappers::ReceiverStream, StreamExt};
+use tokio::sync::{broadcast, mpsc, Notify, Semaphore};
+use tokio_stream::Stream;
 
 use crate::state::*;
 
@@ -35,14 +38,10 @@ type St = State<Arc<AppState>>;
 const VIEWER_HTML: &str = include_str!("../static/index.html");
 const ADMIN_HTML: &str = include_str!("../static/admin.html");
 const LOGIN_HTML: &str = include_str!("../static/login.html");
-/// Browser video player, embedded at build time by build.rs (empty if it couldn't be fetched).
-const PLAYER_JS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mpegts.min.js"));
+/// Browser video player: mpegts.js 1.8.0, the unmodified dist/mpegts.js of the npm package.
+const PLAYER_JS: &[u8] = include_bytes!("../static/player/mpegts.min.js");
 
 async fn player_js() -> Response {
-    if PLAYER_JS.is_empty() {
-        // Pages then fall back to the CDN copy.
-        return (StatusCode::NOT_FOUND, "player not embedded").into_response();
-    }
     (
         [
             (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
@@ -84,7 +83,7 @@ fn client_ip(st: &AppState, addr: SocketAddr, h: &HeaderMap) -> IpAddr {
         if let Some(ip) = h
             .get_all("x-forwarded-for")
             .iter()
-            .last()
+            .next_back()
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.rsplit(',').next())
             .and_then(|s| s.trim().parse::<IpAddr>().ok())
@@ -111,6 +110,8 @@ fn viewer_guard(st: &AppState, ip: IpAddr, h: &HeaderMap, path: &str) -> Result<
             Some((_, p)) if ct_eq(&p, &pw) => {
                 st.viewer_limiter.attempt(ip, true);
             }
+            // The browser is still sending the password from before the admin changed it: ask for the new one.
+            Some((_, p)) if st.retired_viewer_passwords.contains(&p) => return Err(unauthorized("Live stream")),
             Some(_) => {
                 // Wrong password: count it (5 within 15 min locks the IP out for 15 min).
                 if let Check::LockedOut { secs } = st.viewer_limiter.attempt(ip, false) {
@@ -125,12 +126,25 @@ fn viewer_guard(st: &AppState, ip: IpAddr, h: &HeaderMap, path: &str) -> Result<
     Ok(())
 }
 
+/// Pages may only load things from this server, so injected markup couldn't send data anywhere else.
+/// Inline scripts are part of the pages; blob: is how the player feeds the video element.
+macro_rules! csp {
+    ($extra:literal) => {
+        HeaderValue::from_static(concat!(
+            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; ",
+            "img-src 'self' blob: data:; media-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'self'",
+            $extra
+        ))
+    };
+}
+
 /// Headers for every viewer response. The viewer page may be embedded in other sites (iframe).
 async fn viewer_headers(req: Request, next: Next) -> Response {
     let mut res = next.run(req).await;
     let h = res.headers_mut();
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    h.insert(header::CONTENT_SECURITY_POLICY, csp!(""));
     res
 }
 
@@ -143,7 +157,7 @@ async fn admin_headers(req: Request, next: Next) -> Response {
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-    h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("frame-ancestors 'none'"));
+    h.insert(header::CONTENT_SECURITY_POLICY, csp!("; frame-ancestors 'none'"));
     if !cacheable {
         h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
@@ -158,17 +172,52 @@ fn ok() -> Response {
     Json(json!({ "ok": true })).into_response()
 }
 
+/// Write config.toml after a change, and say so if that failed (the change would be lost at the next restart).
+fn saved(st: &AppState) -> Response {
+    match st.save_config() {
+        Ok(()) => ok(),
+        Err(e) => bad(format!("Applied, but config.toml could not be saved: {e}")),
+    }
+}
+
 fn random_key() -> String {
     rand::rng().sample_iter(&Alphanumeric).take(24).map(char::from).collect()
 }
 
-fn flv_response(rx: mpsc::Receiver<Bytes>) -> Response {
-    let stream = ReceiverStream::new(rx).map(Ok::<_, Infallible>);
+/// What the pump hands to a viewer's response: an FLV tag header and its shared body.
+type Chunk = (Bytes, Bytes);
+
+/// Response body for a viewer. Ends at once when `stop` is set, without sending what is still queued.
+struct FlvBody {
+    rx: mpsc::Receiver<Chunk>,
+    body: Option<Bytes>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Stream for FlvBody {
+    type Item = Result<Bytes, Infallible>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.stop.load(Ordering::Relaxed) {
+            return Poll::Ready(None);
+        }
+        if let Some(b) = self.body.take() {
+            return Poll::Ready(Some(Ok(b)));
+        }
+        self.rx.poll_recv(cx).map(|chunk| {
+            let (head, body) = chunk?;
+            self.body = (!body.is_empty()).then_some(body);
+            Some(Ok(head))
+        })
+    }
+}
+
+fn flv_response(rx: mpsc::Receiver<Chunk>, stop: Arc<AtomicBool>) -> Response {
     Response::builder()
         .header(header::CONTENT_TYPE, "video/x-flv")
         .header(header::CACHE_CONTROL, "no-cache, no-store")
         .header("X-Accel-Buffering", "no")
-        .body(Body::from_stream(stream))
+        .body(Body::from_stream(FlvBody { rx, body: None, stop }))
         .unwrap()
 }
 
@@ -288,21 +337,70 @@ async fn live_flv(
             None => return (StatusCode::NOT_FOUND, "No published streams").into_response(),
         },
     };
-    let (tx, rx) = mpsc::channel::<Bytes>(512);
+    if st.viewers.lock().len() >= MAX_VIEWERS {
+        return (StatusCode::SERVICE_UNAVAILABLE, "Too many viewers").into_response();
+    }
     let follows = requested.is_none();
     let (id, ctr, kick) = st.add_viewer(ip, user_agent(&h), first.clone(), follows);
-    tokio::spawn(viewer_task(st.clone(), Some(id), ctr, kick, tx, requested, first, false));
-    flv_response(rx)
+    start_viewer_stream(st, Some(id), ctr, kick, requested, first, false)
 }
 
-async fn push(st: &AppState, tx: &mpsc::Sender<Bytes>, ctr: &AtomicU64, b: Bytes) -> bool {
-    let n = b.len() as u64;
-    if tx.send(b).await.is_err() {
-        return false;
+/// Most viewers at the same time (one HTTP/2 connection can carry several).
+const MAX_VIEWERS: usize = 4096;
+
+struct Output {
+    st: Arc<AppState>,
+    tx: mpsc::Sender<Chunk>,
+    ctr: Arc<AtomicU64>,
+}
+
+impl Output {
+    /// Queue data for the viewer, waiting while its queue is full. False = the viewer is gone.
+    async fn push(&self, head: Bytes, body: Bytes) -> bool {
+        let n = (head.len() + body.len()) as u64;
+        if self.tx.send((head, body)).await.is_err() {
+            return false;
+        }
+        self.ctr.fetch_add(n, Ordering::Relaxed);
+        self.st.bytes_out.fetch_add(n, Ordering::Relaxed);
+        true
     }
-    ctr.fetch_add(n, Ordering::Relaxed);
-    st.bytes_out.fetch_add(n, Ordering::Relaxed);
-    true
+
+    async fn push_tag(&self, kind: u8, ts: i64, body: &Bytes) -> bool {
+        self.push(flv_tag_header(kind, ts as u32, body.len()), body.clone()).await
+    }
+}
+
+/// Start sending a stream, and return the response that carries it. `id` is None for the admin preview.
+fn start_viewer_stream(
+    st: Arc<AppState>,
+    id: Option<u64>,
+    ctr: Arc<AtomicU64>,
+    kick: Arc<Notify>,
+    requested: Option<String>,
+    first: String,
+    preview: bool,
+) -> Response {
+    let (tx, rx) = mpsc::channel::<Chunk>(512);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = stop.clone();
+    let mut status_rx = st.status_tx.subscribe();
+    let mut epoch_rx = st.viewer_epoch.subscribe();
+    tokio::spawn(async move {
+        let out = Output { st: st.clone(), tx, ctr };
+        // The reasons to disconnect are watched next to the pump, not inside it: the pump can be stuck waiting
+        // for a slow viewer, who must still be kickable.
+        tokio::select! {
+            _ = pump(&out, id, requested, first, preview) => {}
+            _ = kick.notified() => stopped.store(true, Ordering::Relaxed),
+            _ = epoch_rx.changed() => stopped.store(true, Ordering::Relaxed),
+            _ = status_rx.wait_for(|s| *s == BroadcastState::Off) => stopped.store(true, Ordering::Relaxed),
+        }
+        if let Some(id) = id {
+            st.remove_viewer(id);
+        }
+    });
+    flv_response(rx, stop)
 }
 
 /// Which stream this viewer should be on right now. None = disconnect.
@@ -314,31 +412,19 @@ fn route(st: &AppState, requested: &Option<String>, preview: bool) -> Option<Str
     }
 }
 
+/// A timestamp this far behind the previous one is a restarted clock (RTMP's wraps after 49 days), not jitter.
+const CLOCK_RESTART_MS: i64 = 10_000;
+
 /// Per-viewer pump: waits for a keyframe, sends FLV header + codec config, then live tags.
 /// Timestamps are rebased so the viewer's timeline stays continuous across pauses, OBS
-/// reconnects and program switches between streams.
-#[allow(clippy::too_many_arguments)]
-async fn viewer_task(
-    st: Arc<AppState>,
-    id: Option<u64>,
-    ctr: Arc<AtomicU64>,
-    kick: Arc<Notify>,
-    tx: mpsc::Sender<Bytes>,
-    requested: Option<String>,
-    first: String,
-    preview: bool,
-) {
+/// reconnects and program switches between streams. Returns when the viewer should be disconnected.
+async fn pump(out: &Output, id: Option<u64>, requested: Option<String>, first: String, preview: bool) {
+    let st = &out.st;
     let mut cur = first;
-    let Some(mut ch) = st.channel(&cur) else {
-        if let Some(id) = id { st.remove_viewer(id); }
-        return;
-    };
+    let Some(mut ch) = st.channel(&cur) else { return };
     let mut media_rx = ch.media_tx.subscribe();
     let mut status_rx = st.status_tx.subscribe();
-    let mut epoch_rx = st.viewer_epoch.subscribe();
     let mut routing_rx = st.routing_tx.subscribe();
-    epoch_rx.borrow_and_update();
-    routing_rx.borrow_and_update();
 
     let mut header_sent = false;
     let mut need_key = true;
@@ -356,6 +442,12 @@ async fn viewer_task(
                         need_key = true;
                         seq_gen = u64::MAX;
                     }
+                    // New codec settings (e.g. another resolution) or a restarted clock: start over from here.
+                    if (tag.keyframe && tag.generation != seq_gen)
+                        || (tag.ts as i64 - offset) < last_out - CLOCK_RESTART_MS
+                    {
+                        need_key = true;
+                    }
                     if need_key {
                         if !(tag.kind == 9 && tag.keyframe) { continue; }
                         let (v, a, g) = { let s = ch.seq.lock(); (s.video.clone(), s.audio.clone(), s.generation) };
@@ -363,34 +455,33 @@ async fn viewer_task(
                         if !header_sent {
                             let mut hdr = FLV_HEADER;
                             hdr[4] = if a.is_some() { 0x05 } else { 0x01 };
-                            if !push(&st, &tx, &ctr, Bytes::copy_from_slice(&hdr)).await { break; }
+                            if !out.push(Bytes::copy_from_slice(&hdr), Bytes::new()).await { return; }
                             header_sent = true;
                         }
                         let t0 = last_out + 40;
                         offset = tag.ts as i64 - t0;
                         if g != seq_gen {
-                            if !push(&st, &tx, &ctr, flv_tag(9, t0 as u32, &v)).await { break; }
+                            if !out.push_tag(9, t0, &flv_body(&v)).await { return; }
                             if let Some(a) = &a {
-                                if !push(&st, &tx, &ctr, flv_tag(8, t0 as u32, a)).await { break; }
+                                if !out.push_tag(8, t0, &flv_body(a)).await { return; }
                             }
                             seq_gen = g;
                         }
                         need_key = false;
                     }
-                    let out = (tag.ts as i64 - offset).max(0);
-                    last_out = last_out.max(out);
-                    if !push(&st, &tx, &ctr, flv_tag(tag.kind, out as u32, &tag.data)).await { break; }
+                    let ts = (tag.ts as i64 - offset).max(0);
+                    last_out = last_out.max(ts);
+                    if !out.push_tag(tag.kind, ts, &tag.body).await { return; }
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => need_key = true,
-                Err(broadcast::error::RecvError::Closed) => break,
+                Err(broadcast::error::RecvError::Closed) => return,
             },
             r = routing_rx.changed() => {
-                if r.is_err() { break; }
-                routing_rx.borrow_and_update();
-                match route(&st, &requested, preview) {
-                    None => break,
+                if r.is_err() { return; }
+                match route(st, &requested, preview) {
+                    None => return,
                     Some(n) if n != cur => {
-                        let Some(c) = st.channel(&n) else { break };
+                        let Some(c) = st.channel(&n) else { return };
                         // Switch streams: resubscribe and resync at the new stream's next keyframe.
                         ch = c;
                         media_rx = ch.media_tx.subscribe();
@@ -404,20 +495,11 @@ async fn viewer_task(
                 }
             }
             r = status_rx.changed() => {
-                if r.is_err() { break; }
-                match *status_rx.borrow_and_update() {
-                    BroadcastState::Off => break,
-                    BroadcastState::Paused => need_key = true,
-                    BroadcastState::On => {}
-                }
+                if r.is_err() { return; }
+                need_key = true; // paused or resumed: continue at the next keyframe
             }
-            _ = epoch_rx.changed() => break,
-            _ = kick.notified() => break,
-            _ = tx.closed() => break,
+            _ = out.tx.closed() => return,
         }
-    }
-    if let Some(id) = id {
-        st.remove_viewer(id);
     }
 }
 
@@ -428,7 +510,7 @@ pub fn admin_router(st: Arc<AppState>) -> Router {
         .route("/", get(|| async { ([(header::CACHE_CONTROL, "no-store")], Html(ADMIN_HTML)) }))
         .route("/login", get(login_page))
         .route("/login-logo", get(login_logo))
-        .route("/api/login", post(login))
+        .route("/api/login", post(login).layer(DefaultBodyLimit::max(8 * 1024)))
         .route("/api/logout", post(logout))
         .route("/mpegts.min.js", get(player_js))
         .route("/api/stats", get(stats))
@@ -467,9 +549,20 @@ pub fn admin_router(st: Arc<AppState>) -> Router {
 /// Every admin route except the sign-in page needs a valid session cookie.
 /// Pages redirect to /login; API calls get 401 so the panel can send the user there.
 async fn admin_auth(State(st): St, req: Request, next: Next) -> Response {
+    // Changes must come from the panel itself. Browsers say where a request comes from; this stops pages on the
+    // same host but another port, which SameSite cookies don't.
+    if !req.method().is_safe() {
+        let site = req.headers().get("sec-fetch-site").map(|v| v.as_bytes());
+        if !matches!(site, None | Some(b"same-origin" | b"none")) {
+            return (StatusCode::FORBIDDEN, Json(json!({ "error": "request from another site refused" }))).into_response();
+        }
+    }
     let path = req.uri().path();
     if matches!(path, "/login" | "/api/login" | "/login-logo") {
-        return next.run(req).await;
+        // Not signed in yet, so don't wait long for a slowly sent request.
+        return tokio::time::timeout(Duration::from_secs(30), next.run(req))
+            .await
+            .unwrap_or_else(|_| StatusCode::REQUEST_TIMEOUT.into_response());
     }
     let token = crate::auth::token_from_cookie(req.headers().get(header::COOKIE).and_then(|v| v.to_str().ok()));
     if token.as_deref().is_some_and(|t| st.auth.touch(t)) {
@@ -507,11 +600,21 @@ async fn login(
     Json(r): Json<LoginReq>,
 ) -> Response {
     use crate::auth::Check;
-    let ip = client_ip(&st, addr, &h);
-    if let Some(secs) = st.auth.locked(ip) {
-        return (StatusCode::TOO_MANY_REQUESTS,
+    // X-Forwarded-For only counts from a local proxy here: anyone else could use it to dodge the lockout.
+    let ip = if crate::proxy::is_local(addr.ip()) { client_ip(&st, addr, &h) } else { addr.ip().to_canonical() };
+    let locked = |secs: u64| {
+        (StatusCode::TOO_MANY_REQUESTS,
             Json(json!({ "error": format!("Too many failed attempts. Try again in {} min.", secs.div_ceil(60)) })))
-            .into_response();
+            .into_response()
+    };
+    if let Some(secs) = st.auth.locked(ip) {
+        return locked(secs);
+    }
+    // Checking a password takes real CPU time. Two at a time, so a flood of sign-ins can't slow down the stream.
+    static CHECKS: Semaphore = Semaphore::const_new(2);
+    let _slot = CHECKS.acquire().await;
+    if let Some(secs) = st.auth.locked(ip) {
+        return locked(secs);
     }
     let (user_ok, hash) = {
         let c = st.cfg.read();
@@ -544,9 +647,7 @@ async fn login(
         Check::LockedOut { secs } => {
             st.log("admin_lockout", &ip.to_string(), Some(user_agent(&h)), None, None,
                 Some(format!("locked for {} min", secs / 60)));
-            (StatusCode::TOO_MANY_REQUESTS,
-                Json(json!({ "error": format!("Too many failed attempts. Try again in {} min.", secs.div_ceil(60)) })))
-                .into_response()
+            locked(secs)
         }
     }
 }
@@ -582,7 +683,7 @@ async fn stats(State(st): St) -> Json<Value> {
         .iter()
         .map(|s| {
             let ch = st.channel(&s.name);
-            let publisher = ch.as_ref().and_then(|c| c.publisher.lock().clone());
+            let publisher = ch.as_ref().and_then(|c| c.publisher_info());
             let kbps = ch.as_ref().map(|c| *c.in_kbps.lock()).unwrap_or(0.0);
             json!({
                 "name": s.name, "key": s.key, "published": s.published,
@@ -654,10 +755,10 @@ async fn stream_add(State(st): St, Json(r): Json<NameReq>) -> Response {
         c.streams.push(StreamDef { name: name.clone(), key: random_key(), published: false });
     }
     st.channels.write().insert(name.clone(), Channel::new(&name));
-    let _ = st.save_config();
+    let done = saved(&st);
     st.bump_routing();
     st.log("stream_add", "-", None, None, None, Some(name));
-    ok()
+    done
 }
 
 #[derive(Deserialize)]
@@ -678,40 +779,45 @@ async fn stream_update(State(st): St, Json(r): Json<StreamUpdateReq>) -> Respons
             s.published = p;
         }
         if r.regenerate_key {
-            s.key = random_key();
+            st.retired_keys.add(std::mem::replace(&mut s.key, random_key()));
         }
     }
-    let _ = st.save_config();
+    if r.regenerate_key {
+        // Whoever is publishing got in with the old key, which may be why it is being replaced.
+        if let Some(ch) = st.channel(&r.name) {
+            ch.kick_publisher();
+        }
+    }
+    let done = saved(&st);
     st.bump_routing();
-    ok()
+    done
 }
 
 async fn stream_delete(State(st): St, Json(r): Json<NameReq>) -> Response {
     {
         let mut c = st.cfg.write();
-        let before = c.streams.len();
-        c.streams.retain(|s| s.name != r.name);
-        if c.streams.len() == before {
+        let Some(i) = c.streams.iter().position(|s| s.name == r.name) else {
             return bad("No such stream");
-        }
+        };
+        st.retired_keys.add(c.streams.remove(i).key);
         if c.program.as_deref() == Some(r.name.as_str()) {
             c.program = None;
         }
     }
     let removed = st.channels.write().remove(&r.name);
     if let Some(ch) = removed {
-        ch.kick_publisher.notify_one();
+        ch.kick_publisher();
     }
-    let _ = st.save_config();
+    let done = saved(&st);
     st.bump_routing();
     st.log("stream_delete", "-", None, None, None, Some(r.name));
-    ok()
+    done
 }
 
 async fn stream_kick(State(st): St, Json(r): Json<NameReq>) -> Response {
     match st.channel(&r.name) {
         Some(ch) => {
-            ch.kick_publisher.notify_one();
+            ch.kick_publisher();
             ok()
         }
         None => bad("No such stream"),
@@ -727,10 +833,10 @@ async fn set_program(State(st): St, Json(r): Json<NameReq>) -> Response {
         }
         c.program = Some(r.name.clone());
     }
-    let _ = st.save_config();
+    let done = saved(&st);
     st.bump_routing();
     st.log("program", "-", None, None, None, Some(format!("switched to {}", r.name)));
-    ok()
+    done
 }
 
 /// Admin preview of any stream (published or not). Not counted as a viewer.
@@ -738,11 +844,7 @@ async fn preview_flv(State(st): St, Query(q): Query<StreamQuery>) -> Response {
     let Some(name) = q.stream.filter(|n| st.channel(n).is_some()) else {
         return (StatusCode::NOT_FOUND, "No such stream").into_response();
     };
-    let (tx, rx) = mpsc::channel::<Bytes>(512);
-    let ctr = Arc::new(AtomicU64::new(0));
-    let kick = Arc::new(Notify::new());
-    tokio::spawn(viewer_task(st.clone(), None, ctr, kick, tx, Some(name.clone()), name, true));
-    flv_response(rx)
+    start_viewer_stream(st, None, Default::default(), Default::default(), Some(name.clone()), name, true)
 }
 
 // ----- settings -----
@@ -765,14 +867,55 @@ struct SettingsReq {
     proxy_protocol: Option<bool>,
 }
 
+/// Check new listening addresses before anything is changed. The admin address only takes effect after a restart,
+/// when a mistake would stop the whole server from starting, so that one is tried out here.
+async fn check_binds(cur: &Config, r: &SettingsReq) -> Result<(), String> {
+    let mut addrs = vec![];
+    for (what, old, new) in [
+        ("Viewer", &cur.viewer_bind, &r.viewer_bind),
+        ("RTMP", &cur.rtmp_bind, &r.rtmp_bind),
+        ("Admin", &cur.admin_bind, &r.admin_bind),
+    ] {
+        let changed = new.as_ref().filter(|n| *n != old);
+        match (changed.unwrap_or(old).parse::<SocketAddr>(), changed) {
+            (Ok(a), _) => addrs.push((what, a, changed.is_some())),
+            (Err(_), Some(n)) => return Err(format!("{what} address: '{n}' is not ip:port, e.g. 0.0.0.0:8090")),
+            (Err(_), None) => {}
+        }
+    }
+    for (i, (what, a, changed)) in addrs.iter().enumerate() {
+        for (other, b, other_changed) in &addrs[i + 1..] {
+            if (*changed || *other_changed) && a.port() == b.port() {
+                return Err(format!("{what} and {other} can't both use port {}", a.port()));
+            }
+        }
+    }
+    if let Some((_, a, true)) = addrs.iter().find(|x| x.0 == "Admin") {
+        // Same port, other address: the port is in use by this panel, so only try the address.
+        let same_port = cur.admin_bind.parse::<SocketAddr>().is_ok_and(|c| c.port() == a.port());
+        let probe = SocketAddr::new(a.ip(), if same_port { 0 } else { a.port() });
+        if let Err(e) = tokio::net::TcpListener::bind(probe).await {
+            return Err(format!("Admin address {a} can't be used on this computer: {e}"));
+        }
+    }
+    Ok(())
+}
+
 async fn settings(State(st): St, Json(r): Json<SettingsReq>) -> Response {
     let mut notes = vec![];
+    let cur = st.cfg.read().clone();
+    if let Err(e) = check_binds(&cur, &r).await {
+        return bad(e);
+    }
+    let app_name = r.app_name.as_deref().map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
+    if app_name.as_ref().is_some_and(|a| a.len() > 64 || a.chars().any(|c| c.is_whitespace() || c.is_control())) {
+        return bad("The RTMP app name can't contain spaces (64 characters at most)");
+    }
     let mut new_admin_hash = match r.admin_password.clone() {
         Some(p) if p.len() < 8 => return bad("Admin password must be at least 8 characters"),
         Some(p) => tokio::task::spawn_blocking(move || crate::auth::hash_password(&p)).await.ok(),
         None => None,
     };
-    let cur = st.cfg.read().clone();
 
     if let Some(b) = r.viewer_bind.filter(|b| *b != cur.viewer_bind) {
         if let Err(e) = crate::start_viewer(st.clone(), &b).await {
@@ -783,22 +926,29 @@ async fn settings(State(st): St, Json(r): Json<SettingsReq>) -> Response {
     }
     if let Some(b) = r.rtmp_bind.filter(|b| *b != cur.rtmp_bind) {
         if let Err(e) = crate::start_rtmp(st.clone(), &b).await {
+            let _ = st.save_config(); // keep a viewer address that was just changed
             return bad(format!("rtmp bind {b}: {e}"));
         }
         st.cfg.write().rtmp_bind = b;
         notes.push("rtmp listener rebound");
     }
     if let Some(b) = r.admin_bind.filter(|b| *b != cur.admin_bind) {
-        if b.parse::<SocketAddr>().is_err() {
-            return bad("admin_bind must be ip:port");
-        }
         st.cfg.write().admin_bind = b;
         notes.push("admin bind saved; takes effect after restart");
     }
+    let mut password_added = false;
     {
         let mut c = st.cfg.write();
-        if let Some(v) = r.app_name.filter(|v| !v.is_empty()) { c.app_name = v; }
-        if let Some(v) = r.viewer_password { c.viewer_password = if v.is_empty() { None } else { Some(v) }; }
+        if let Some(v) = app_name { c.app_name = v; }
+        if let Some(v) = r.viewer_password {
+            let new = Some(v).filter(|v| !v.is_empty());
+            if new != c.viewer_password {
+                password_added = new.is_some();
+                if let Some(old) = std::mem::replace(&mut c.viewer_password, new) {
+                    st.retired_viewer_passwords.add(old);
+                }
+            }
+        }
         if let Some(v) = new_admin_hash.take() {
             c.admin_password_hash = v;
             c.admin_password.clear();
@@ -810,6 +960,9 @@ async fn settings(State(st): St, Json(r): Json<SettingsReq>) -> Response {
         if let Some(v) = r.show_logo_on_viewer { c.show_logo_on_viewer = v; }
         if let Some(v) = r.proxy_protocol { c.proxy_protocol = v; }
         if let Some(v) = r.footer_text { c.footer_text = v.trim().chars().take(300).collect(); }
+    }
+    if password_added {
+        st.viewer_epoch.send_modify(|e| *e += 1); // current viewers must enter the new password
     }
     if r.show_stream_picker.is_some() {
         st.bump_routing(); // viewers on individual streams return to the main feed if the picker was hidden
@@ -854,8 +1007,7 @@ async fn set_acl(State(st): St, Json(r): Json<AclReq>) -> Response {
         c.blacklist = bl;
     }
     st.enforce_acl();
-    let _ = st.save_config();
-    ok()
+    saved(&st)
 }
 
 #[derive(Deserialize)]
@@ -887,8 +1039,7 @@ async fn acl_edit(State(st): St, Path(action): Path<String>, Json(r): Json<AclEd
         }
     }
     st.enforce_acl();
-    let _ = st.save_config();
-    ok()
+    saved(&st)
 }
 
 #[derive(Deserialize)]
@@ -918,10 +1069,10 @@ async fn kick_viewer(State(st): St, Json(r): Json<KickReq>) -> Response {
             }
         }
         st.enforce_acl();
-        let _ = st.save_config();
     }
+    let done = if r.block { saved(&st) } else { ok() };
     st.log("kick", &ip.to_string(), None, None, None, Some(if r.block { "and blacklisted".into() } else { String::new() }));
-    ok()
+    done
 }
 
 // ----- log + offline image -----
@@ -971,10 +1122,6 @@ async fn save_image(st: &AppState, which: Img, body: Bytes) -> Response {
         return bad("Upload a PNG, JPEG, GIF or WebP image");
     };
     let path = format!("{}.{ext}", which.file_stem());
-    let old = which.cfg_path(&mut st.cfg.write()).clone();
-    if let Some(old) = old.filter(|o| *o != path) {
-        let _ = tokio::fs::remove_file(old).await;
-    }
     if let Err(e) = tokio::fs::write(&path, &body).await {
         return bad(format!("could not save image: {e}"));
     }
@@ -983,10 +1130,13 @@ async fn save_image(st: &AppState, which: Img, body: Bytes) -> Response {
         data: body,
         version: chrono::Utc::now().timestamp_millis(),
     });
-    *which.cfg_path(&mut st.cfg.write()) = Some(path);
-    let _ = st.save_config();
+    let old = which.cfg_path(&mut st.cfg.write()).replace(path.clone());
+    if let Some(old) = old.filter(|o| *o != path) {
+        let _ = tokio::fs::remove_file(old).await;
+    }
+    let done = saved(st);
     st.log("image", "-", None, None, None, Some(format!("{} uploaded", which.file_stem())));
-    ok()
+    done
 }
 
 async fn remove_image(st: &AppState, which: Img) -> Response {
@@ -995,8 +1145,7 @@ async fn remove_image(st: &AppState, which: Img) -> Response {
         let _ = tokio::fs::remove_file(old).await;
     }
     *which.slot(st).write() = None;
-    let _ = st.save_config();
-    ok()
+    saved(st)
 }
 
 async fn upload_offline_image(State(st): St, body: Bytes) -> Response {
@@ -1024,5 +1173,176 @@ async fn download_log(State(st): St) -> Response {
         )
             .into_response(),
         Err(e) => bad(format!("cannot read log: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::Method;
+    use tower::ServiceExt;
+
+    fn state(cfg: Config) -> Arc<AppState> {
+        let dir = std::env::temp_dir().join(format!("rtmp-relay-test-{}-{}", std::process::id(), random_key()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stream = |name: &str| StreamDef { name: name.into(), key: format!("key-{name}"), published: false };
+        let cfg = Config {
+            viewer_log: dir.join("viewers.log").to_string_lossy().into_owned(),
+            streams: vec![stream("main"), stream("cam2")],
+            program: Some("main".into()),
+            admin_password_hash: crate::auth::hash_password("test-password"),
+            ..cfg
+        };
+        AppState::new(dir.join("config.toml"), cfg, None)
+    }
+
+    struct Reply {
+        status: u16,
+        cookie: Option<String>,
+        json: Value,
+    }
+
+    async fn send(app: Router, from: &str, method: Method, path: &str, headers: &[(&str, &str)], body: Value) -> Reply {
+        let mut req = Request::builder().method(method).uri(path).header("content-type", "application/json");
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        let mut req = req.body(Body::from(body.to_string())).unwrap();
+        req.extensions_mut().insert(ConnectInfo(SocketAddr::new(from.parse().unwrap(), 5000)));
+        let res = app.oneshot(req).await.unwrap();
+        let status = res.status().as_u16();
+        let cookie = res.headers().get("set-cookie").map(|c| c.to_str().unwrap().split(';').next().unwrap().to_string());
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        Reply { status, cookie, json: serde_json::from_slice(&bytes).unwrap_or(Value::Null) }
+    }
+
+    async fn login(st: &Arc<AppState>, from: &str, headers: &[(&str, &str)], password: &str) -> Reply {
+        let body = json!({ "user": "admin", "password": password });
+        send(admin_router(st.clone()), from, Method::POST, "/api/login", headers, body).await
+    }
+
+    async fn admin(st: &Arc<AppState>, cookie: &str, path: &str, body: Value) -> Reply {
+        send(admin_router(st.clone()), "203.0.113.1", Method::POST, path, &[("cookie", cookie)], body).await
+    }
+
+    #[tokio::test]
+    async fn admin_needs_a_session() {
+        let st = state(Config::default());
+        for path in ["/api/stats", "/api/log", "/api/log/download", "/api/preview.flv?stream=main", "/api/logo"] {
+            let r = send(admin_router(st.clone()), "203.0.113.1", Method::GET, path, &[], Value::Null).await;
+            assert_eq!(r.status, 401, "{path}");
+        }
+        assert_eq!(login(&st, "203.0.113.1", &[], "nope").await.status, 401);
+        let cookie = login(&st, "203.0.113.1", &[], "test-password").await.cookie.unwrap();
+        let app = admin_router(st.clone());
+        assert_eq!(send(app, "203.0.113.1", Method::GET, "/api/stats", &[("cookie", &cookie)], Value::Null).await.status, 200);
+        // Same cookie, but the request comes from another site or port.
+        let headers = [("cookie", cookie.as_str()), ("sec-fetch-site", "same-site")];
+        let app = admin_router(st.clone());
+        let r = send(app, "203.0.113.1", Method::POST, "/api/state", &headers, json!({ "state": "off" })).await;
+        assert_eq!(r.status, 403);
+        assert_eq!(st.status(), BroadcastState::On);
+    }
+
+    #[tokio::test]
+    async fn sign_in_lockout_cannot_be_dodged_with_a_header() {
+        let st = state(Config { trust_proxy_headers: true, ..Default::default() });
+        for i in 0..5 {
+            let fake = format!("198.51.100.{i}");
+            login(&st, "203.0.113.1", &[("x-forwarded-for", &fake)], "nope").await;
+        }
+        let r = login(&st, "203.0.113.1", &[("x-forwarded-for", "198.51.100.99")], "test-password").await;
+        assert_eq!(r.status, 429);
+        assert_eq!(login(&st, "203.0.113.2", &[], "test-password").await.status, 200);
+    }
+
+    #[tokio::test]
+    async fn new_streams_are_private_and_take_does_not_publish() {
+        let st = state(Config::default());
+        let cookie = login(&st, "203.0.113.1", &[], "test-password").await.cookie.unwrap();
+        assert_eq!(admin(&st, &cookie, "/api/streams/add", json!({ "name": "cam3" })).await.status, 200);
+        assert!(!st.is_published("cam3"));
+        assert_eq!(admin(&st, &cookie, "/api/program", json!({ "name": "cam3" })).await.status, 200);
+        assert!(!st.is_published("cam3"));
+        let r = send(viewer_router(st.clone()), "203.0.113.9", Method::GET, "/status", &[], Value::Null).await;
+        assert_eq!(r.json["streams"], json!([]));
+        assert!(!r.json.to_string().contains("cam3"));
+    }
+
+    #[tokio::test]
+    async fn replacing_a_key_disconnects_the_publisher() {
+        let st = state(Config::default());
+        let cookie = login(&st, "203.0.113.1", &[], "test-password").await.cookie.unwrap();
+        let kick = st.channel("main").unwrap().start_publisher("203.0.113.7".parse().unwrap(), 1).unwrap();
+        admin(&st, &cookie, "/api/streams/update", json!({ "name": "main", "regenerate_key": true })).await;
+        tokio::time::timeout(Duration::from_secs(1), kick.notified()).await.expect("publisher kicked");
+        assert!(st.stream_for_key("key-main").is_none());
+        assert!(st.retired_keys.contains("key-main"));
+    }
+
+    #[tokio::test]
+    async fn blocking_an_address_disconnects_its_publisher() {
+        let st = state(Config::default());
+        let cookie = login(&st, "203.0.113.1", &[], "test-password").await.cookie.unwrap();
+        let kick = st.channel("main").unwrap().start_publisher("203.0.113.7".parse().unwrap(), 1).unwrap();
+        admin(&st, &cookie, "/api/acl/add", json!({ "list": "blacklist", "entry": "203.0.113.7" })).await;
+        tokio::time::timeout(Duration::from_secs(1), kick.notified()).await.expect("publisher kicked");
+    }
+
+    #[tokio::test]
+    async fn old_viewer_password_is_refused_without_a_lockout() {
+        let st = state(Config { viewer_password: Some("old".into()), ..Default::default() });
+        let cookie = login(&st, "203.0.113.1", &[], "test-password").await.cookie.unwrap();
+        admin(&st, &cookie, "/api/settings", json!({ "viewer_password": "new" })).await;
+        let status = |pw: &'static str| {
+            let auth = format!("Basic {}", B64.encode(format!("x:{pw}")));
+            let app = viewer_router(st.clone());
+            async move {
+                send(app, "203.0.113.9", Method::GET, "/status", &[("authorization", &auth)], Value::Null).await.status
+            }
+        };
+        for _ in 0..10 {
+            assert_eq!(status("old").await, 401);
+        }
+        assert_eq!(status("new").await, 200);
+        for _ in 0..5 {
+            assert_eq!(status("guess").await, 401);
+        }
+        assert_eq!(status("new").await, 429);
+    }
+
+    #[tokio::test]
+    async fn bad_addresses_are_refused_before_anything_changes() {
+        let st = state(Config::default());
+        let cookie = login(&st, "203.0.113.1", &[], "test-password").await.cookie.unwrap();
+        for body in [
+            json!({ "admin_bind": "nonsense" }),
+            json!({ "admin_bind": "203.0.113.200:8091" }), // not an address of this computer
+            json!({ "viewer_bind": "0.0.0.0:1935" }),      // the RTMP port
+        ] {
+            assert_eq!(admin(&st, &cookie, "/api/settings", body).await.status, 400);
+        }
+        let c = st.cfg.read();
+        assert_eq!((c.admin_bind.as_str(), c.viewer_bind.as_str()), ("0.0.0.0:8091", "0.0.0.0:8090"));
+    }
+
+    /// Everything a viewer has queued up is dropped, even if it isn't reading, when the broadcast goes off.
+    #[tokio::test]
+    async fn a_viewer_that_is_not_reading_can_be_disconnected() {
+        let st = state(Config::default());
+        let (id, ctr, kick) = st.add_viewer("203.0.113.9".parse().unwrap(), String::new(), "main".into(), true);
+        let res = start_viewer_stream(st.clone(), Some(id), ctr, kick.clone(), None, "main".into(), false);
+        let ch = st.channel("main").unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        ch.on_media(9, 0, Bytes::from_static(&[0x17, 0, 0, 0, 0]), true);
+        for i in 0..1500 {
+            ch.on_media(9, i * 33, Bytes::from_static(&[0x17, 1, 0, 0, 0, 1]), true);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(st.viewers.lock().len(), 1);
+        kick.notify_one();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(st.viewers.lock().len(), 0);
+        assert!(axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap().is_empty());
     }
 }

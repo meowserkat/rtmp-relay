@@ -309,9 +309,8 @@
 </aside>
 
 <div id="toast"></div>
-<!-- Video player: served by this server (embedded in the .exe); CDN only as a fallback. -->
+<!-- Video player: served by this server (built into the .exe). -->
 <script src="mpegts.min.js"></script>
-<script>window.mpegts || document.write('<script src="https://cdn.jsdelivr.net/npm/mpegts.js@1.8.0/dist/mpegts.min.js"><\/script>')</script>
 <script>
 const $ = id => document.getElementById(id);
 let last = null, formsLoaded = false;
@@ -542,7 +541,7 @@ window.setPicker = async on => { await api('api/settings', { show_stream_picker:
 window.take = async name => { await api('api/program', { name }); toast(name + ' is now on the main feed'); refresh(); };
 window.streamPublish = async (name, published) => { await api('api/streams/update', { name, published }); refresh(); };
 window.regen = async name => {
-  if (!confirm('Generate a new key for ' + name + '? OBS will need the new key.')) return;
+  if (!confirm('Generate a new key for ' + name + '? Whoever is streaming with the old key is disconnected; put the new key in OBS.')) return;
   await api('api/streams/update', { name, regenerate_key: true }); revealed.add(name); toast('New key generated'); refresh();
 };
 window.streamAction = async (action, name, msg) => {

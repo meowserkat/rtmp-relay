@@ -1,4 +1,5 @@
 mod auth;
+mod limits;
 mod proxy;
 mod rtmp;
 mod service;
@@ -7,14 +8,17 @@ mod web;
 
 use std::{net::SocketAddr, path::PathBuf, sync::atomic::Ordering, sync::Arc, time::Duration};
 
+use anyhow::Context;
 use axum::{extract::ConnectInfo, Router};
 use hyper_util::{
     rt::{TokioExecutor, TokioIo, TokioTimer},
     server::conn::auto::Builder as ConnBuilder,
     service::TowerToHyperService,
 };
+use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 use rand::{distr::Alphanumeric, Rng};
-use state::{AppState, Config};
+use limits::{IpSlots, StallGuard};
+use state::{AppState, Config, LogFile};
 use tokio::{
     net::{TcpListener, TcpStream},
     task::JoinHandle,
@@ -29,15 +33,19 @@ fn random(n: usize) -> String {
 pub fn load_or_create(path: &PathBuf) -> anyhow::Result<Config> {
     let mut cfg: Config = if path.exists() {
         // Ignore a UTF-8 byte-order mark (added by Notepad and some installers).
-        toml::from_str(std::fs::read_to_string(path)?.trim_start_matches('\u{feff}'))?
+        let text = std::fs::read_to_string(path).with_context(|| format!("can't read {}", path.display()))?;
+        toml::from_str(text.trim_start_matches('\u{feff}'))
+            .with_context(|| format!("{} has a mistake in it", path.display()))?
     } else {
         Config::default()
     };
     let mut changed = !path.exists();
     // Migrate the old single `stream_key` into the stream list; create a default stream.
     if cfg.streams.is_empty() {
-        let key = if cfg.stream_key.is_empty() { random(24) } else { std::mem::take(&mut cfg.stream_key) };
-        cfg.streams.push(state::StreamDef { name: "main".into(), key, published: true });
+        // It is on the main feed, but like every new stream not published in the stream picker.
+        let migrated = !cfg.stream_key.is_empty();
+        let key = if migrated { std::mem::take(&mut cfg.stream_key) } else { random(24) };
+        cfg.streams.push(state::StreamDef { name: "main".into(), key, published: migrated });
         cfg.program = Some("main".into());
         changed = true;
     } else if !cfg.stream_key.is_empty() {
@@ -74,14 +82,21 @@ async fn load_tls(cfg: &Config) -> anyhow::Result<Option<Arc<rustls::ServerConfi
     let (cert, key) = match (&cfg.tls_cert, &cfg.tls_key) {
         (Some(c), Some(k)) => {
             tracing::info!("TLS: using certificate {c}");
-            (std::fs::read(c)?, std::fs::read(k)?)
+            let read = |p: &String| std::fs::read(p).with_context(|| format!("can't read the TLS file {p}"));
+            (read(c)?, read(k)?)
         }
         _ => self_signed(cfg)?,
     };
-    let certs = rustls_pemfile::certs(&mut cert.as_slice()).collect::<Result<Vec<_>, _>>()?;
-    let key = rustls_pemfile::private_key(&mut key.as_slice())?
-        .ok_or_else(|| anyhow::anyhow!("no private key found in the TLS key file"))?;
-    let mut sc = rustls::ServerConfig::builder()
+    let certs = CertificateDer::pem_slice_iter(&cert)
+        .collect::<Result<Vec<_>, _>>()
+        .context("the TLS certificate file is not valid PEM")?;
+    let key = PrivateKeyDer::from_pem_slice(&key).context("no private key found in the TLS key file")?;
+    // Newer rustls deprecates ring in favour of aws-lc-rs, which needs CMake/NASM to build on Windows.
+    // ring is still supported and keeps the build simple, so it stays.
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut sc = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(certs, key)?;
     sc.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
@@ -149,6 +164,10 @@ fn scheme(st: &AppState) -> &'static str {
 
 /// Maximum simultaneous connections per HTTP(S) listener.
 const MAX_CONNECTIONS: usize = 4096;
+/// ... and from one internet address. Generous, because a company or campus can share one address.
+const MAX_CONNECTIONS_PER_IP: usize = 512;
+/// Disconnect a client that accepts no data for this long.
+const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Serve a router on ip:port, over HTTPS when TLS is configured.
 /// Each connection: optional PROXY-protocol header → optional TLS → HTTP/1.1 or HTTP/2.
@@ -165,6 +184,7 @@ async fn serve_app(
     let tls = st.tls.clone().map(TlsAcceptor::from);
     // Cap simultaneous connections per listener so a flood can't exhaust sockets/memory.
     let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
+    let per_ip = IpSlots::new(MAX_CONNECTIONS_PER_IP);
     Ok(tokio::spawn(async move {
         loop {
             let (tcp, peer) = match listener.accept().await {
@@ -180,9 +200,9 @@ async fn serve_app(
                 drop(tcp);
                 continue;
             };
-            let (st, app, tls) = (st.clone(), app.clone(), tls.clone());
+            let (st, app, tls, per_ip) = (st.clone(), app.clone(), tls.clone(), per_ip.clone());
             tokio::spawn(async move {
-                if let Err(e) = serve_conn(st, tcp, peer, tls, app).await {
+                if let Err(e) = serve_conn(st, tcp, peer, tls, app, per_ip).await {
                     tracing::debug!("{name} {peer}: {e}");
                 }
                 drop(permit);
@@ -197,10 +217,15 @@ async fn serve_conn(
     peer: SocketAddr,
     tls: Option<TlsAcceptor>,
     app: Router,
+    per_ip: IpSlots,
 ) -> anyhow::Result<()> {
     let _ = tcp.set_nodelay(true);
     let use_pp = st.cfg.read().proxy_protocol;
     let client = proxy::resolve_peer(use_pp, &mut tcp, peer).await?;
+    let Some(_slot) = per_ip.acquire(client.ip()) else {
+        anyhow::bail!("more than {MAX_CONNECTIONS_PER_IP} connections from this address");
+    };
+    let tcp = StallGuard::new(tcp, STALL_TIMEOUT);
 
     // Make the (possibly tunnel-supplied) client address available to handlers via ConnectInfo.
     let svc = tower::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
@@ -381,16 +406,13 @@ pub fn data_folder(arg: Option<PathBuf>) -> anyhow::Result<PathBuf> {
 pub fn init_tracing(to_file: bool) {
     let timer = tracing_subscriber::fmt::time::ChronoLocal::new("%Y-%m-%d %H:%M:%S%.3f".to_string());
     if to_file {
-        let path = std::path::Path::new("rtmp-relay.log");
-        if std::fs::metadata(path).map(|m| m.len() > 20 * 1024 * 1024).unwrap_or(false) {
-            let _ = std::fs::rename(path, "rtmp-relay.log.1");
-        }
-        if let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let log = LogFile::open("rtmp-relay.log");
+        if log.is_open() {
             tracing_subscriber::fmt()
                 .with_target(false)
                 .with_ansi(false)
                 .with_timer(timer)
-                .with_writer(std::sync::Mutex::new(f))
+                .with_writer(std::sync::Mutex::new(log))
                 .init();
             return;
         }
@@ -487,11 +509,6 @@ pub fn run_blocking(config_file: PathBuf, shutdown: Option<tokio::sync::watch::R
 }
 
 async fn run(path: PathBuf, shutdown: Option<tokio::sync::watch::Receiver<bool>>) -> anyhow::Result<()> {
-    // The ring provider is deprecated in newer rustls in favour of aws-lc-rs, which needs CMake/NASM to build on
-    // Windows. ring is still supported and keeps the build simple, so it stays.
-    #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     let cfg = load_or_create(&path)?;
     let tls = load_tls(&cfg).await?;
     let st = AppState::new(path, cfg.clone(), tls);

@@ -3,7 +3,7 @@
 ; Installs rtmp-relay.exe to Program Files, keeps settings in C:\ProgramData\RTMP Relay, and installs + starts the
 ; "RTMP Relay" Windows service (auto-start). Adds an uninstaller to Apps & features.
 ;
-; Build (done by GitHub Actions):  ISCC.exe /DAppVersion=0.0.19 windows\installer.iss
+; Build (done by GitHub Actions):  ISCC.exe /DAppVersion=0.0.20 windows\installer.iss
 ; Silent install:   rtmp-relay-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /ADMINPASSWORD=your-password
 ;                   (/ADMINPASSWORD is required for a first silent install; upgrades keep the existing settings)
 ; Silent uninstall: "C:\Program Files\RTMP Relay\unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES   (settings are kept)
@@ -17,10 +17,14 @@ AppId={{8F3B5C2A-6D41-4E8B-9B7A-2C5E1F0A9D34}
 AppName=RTMP Relay
 AppVersion={#AppVersion}
 AppVerName=RTMP Relay {#AppVersion}
+VersionInfoVersion={#AppVersion}
 AppPublisher=meowserkat
 DefaultDirName={autopf}\RTMP Relay
 DefaultGroupName=RTMP Relay
+; One question (the admin password), then it installs. /DIR= still works for another folder.
+DisableDirPage=yes
 DisableProgramGroupPage=yes
+DisableReadyPage=yes
 PrivilegesRequired=admin
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
@@ -32,22 +36,25 @@ SolidCompression=yes
 WizardStyle=modern
 UninstallDisplayName=RTMP Relay
 UninstallDisplayIcon={app}\rtmp-relay.exe
-SetupLogging=yes
+; Off, because the log would contain /ADMINPASSWORD=. Add /LOG=file to a command line to get one.
+SetupLogging=no
 CloseApplications=no
 
 [Files]
 Source: "..\target\release\rtmp-relay.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\ADVANCED.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\CHANGELOG.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\config.example.toml"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
+Name: "{group}\RTMP Relay admin panel"; Filename: "{code:AdminUrl}"
 Name: "{group}\RTMP Relay settings folder"; Filename: "{commonappdata}\RTMP Relay"
 Name: "{group}\RTMP Relay README"; Filename: "{app}\README.md"
 Name: "{group}\Uninstall RTMP Relay"; Filename: "{uninstallexe}"
 
 [Run]
-Filename: "https://127.0.0.1:8091/"; Description: "Open the admin panel (your browser will warn about the self-signed certificate once)"; Flags: postinstall shellexec nowait skipifsilent unchecked
+Filename: "{code:AdminUrl}"; Description: "Open the admin panel now (the browser warns once: choose Advanced, then Continue)"; Flags: postinstall shellexec nowait skipifsilent
 
 [Code]
 var
@@ -61,6 +68,53 @@ end;
 function ConfigFile: String;
 begin
   Result := DataDir + '\config.toml';
+end;
+
+{ Text between double quotes on a config.toml line like: admin_bind = "0.0.0.0:8091" }
+function Quoted(Line: String): String;
+var
+  P: Integer;
+begin
+  Result := '';
+  P := Pos('"', Line);
+  if P = 0 then
+    Exit;
+  Result := Copy(Line, P + 1, Length(Line));
+  P := Pos('"', Result);
+  Result := Copy(Result, 1, P - 1);
+end;
+
+{ Address of the admin panel on this computer, following the settings kept from an earlier version. }
+function AdminUrl(Param: String): String;
+var
+  Lines: TArrayOfString;
+  I, P: Integer;
+  Line, Bind, Host, Port, Scheme: String;
+begin
+  Scheme := 'https';
+  Host := '127.0.0.1';
+  Port := '8091';
+  if LoadStringsFromFile(ConfigFile, Lines) then
+    for I := 0 to GetArrayLength(Lines) - 1 do
+    begin
+      Line := Trim(Lines[I]);
+      if Pos('admin_bind', Line) = 1 then
+      begin
+        Bind := Quoted(Line);
+        P := Length(Bind);
+        while (P > 0) and (Bind[P] <> ':') do
+          P := P - 1;
+        if P > 1 then
+        begin
+          Port := Copy(Bind, P + 1, Length(Bind));
+          if (Copy(Bind, 1, P - 1) <> '0.0.0.0') and (Copy(Bind, 1, P - 1) <> '[::]') then
+            Host := Copy(Bind, 1, P - 1);
+        end;
+      end
+      else if (Pos('https', Line) = 1) and (Pos('false', Line) > 0) then
+        Scheme := 'http';
+    end;
+  Result := Scheme + '://' + Host + ':' + Port + '/';
 end;
 
 function PasswordParam: String;
@@ -103,7 +157,7 @@ begin
   PwPage := CreateInputQueryPage(wpSelectDir,
     'Admin password',
     'Choose the password for the RTMP Relay admin panel.',
-    'The admin user name is "admin". Use at least 8 characters; you can change it later in the admin panel''s Settings menu.');
+    'You will sign in with the user name "admin" and this password. Use at least 8 characters and write it down.');
   PwPage.Add('Password:', True);
   PwPage.Add('Confirm password:', True);
   { /ADMINPASSWORD= fills the page (used by silent installs). }
@@ -156,6 +210,15 @@ begin
   if CurStep <> ssPostInstall then
     Exit;
 
+  { Any Windows user may create folders in ProgramData. If this one was there before the first install, take it
+    over and drop whatever permissions it came with. }
+  if DirExists(DataDir) and (not FileExists(ConfigFile)) then
+  begin
+    Exec(ExpandConstant('{sys}\icacls.exe'), '"' + DataDir + '" /setowner *S-1-5-32-544 /T /Q',
+      '', SW_HIDE, ewWaitUntilTerminated, Ignored);
+    Exec(ExpandConstant('{sys}\icacls.exe'), '"' + DataDir + '" /reset /T /Q',
+      '', SW_HIDE, ewWaitUntilTerminated, Ignored);
+  end;
   ForceDirectories(DataDir);
   { Settings folder: only Administrators, SYSTEM and the service account (Local Service) may access it,
     because config.toml holds stream keys and the viewer password. }

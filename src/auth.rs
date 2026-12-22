@@ -9,6 +9,8 @@ use std::{
 use parking_lot::Mutex;
 use rand::{distr::Alphanumeric, Rng};
 
+use crate::limits::ip_key;
+
 pub const COOKIE: &str = "rr_admin";
 /// Sessions expire after this long without any activity.
 const IDLE: Duration = Duration::from_secs(12 * 3600);
@@ -40,7 +42,7 @@ impl Auth {
     pub fn locked(&self, ip: IpAddr) -> Option<u64> {
         let now = Instant::now();
         let f = self.fails.lock();
-        f.get(&ip)
+        f.get(&ip_key(ip))
             .and_then(|f| f.locked_until)
             .filter(|t| *t > now)
             .map(|t| (t - now).as_secs().max(1))
@@ -51,6 +53,7 @@ impl Auth {
         if let Some(secs) = self.locked(ip) {
             return Check::LockedOut { secs };
         }
+        let ip = ip_key(ip);
         let now = Instant::now();
         let mut fails = self.fails.lock();
         if success {
@@ -161,4 +164,30 @@ pub fn verify_password(password: &str, stored: &str) -> bool {
         return false;
     };
     pbkdf2::verify(pbkdf2::PBKDF2_HMAC_SHA256, iters, &salt, password.as_bytes(), &hash).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn password_hash_round_trip() {
+        let h = hash_password("correct horse");
+        assert!(verify_password("correct horse", &h));
+        assert!(!verify_password("wrong", &h));
+        assert!(!verify_password("", ""));
+    }
+
+    #[test]
+    fn locks_out_after_repeated_failures() {
+        let a = Auth::default();
+        let ip: IpAddr = "2001:db8::1".parse().unwrap();
+        for _ in 0..MAX_FAILS {
+            a.attempt(ip, false);
+        }
+        assert!(matches!(a.attempt(ip, true), Check::LockedOut { .. }));
+        // A neighbouring address in the same IPv6 network is the same person.
+        assert!(a.locked("2001:db8::2".parse().unwrap()).is_some());
+        assert!(a.locked("2001:db8:0:1::1".parse().unwrap()).is_none());
+    }
 }

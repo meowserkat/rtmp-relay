@@ -141,19 +141,29 @@ mod imp {
 
     // ---------- management commands ----------
 
+    fn windows_code(e: &windows_service::Error) -> Option<i32> {
+        std::error::Error::source(e).and_then(|s| s.downcast_ref::<std::io::Error>()).and_then(|io| io.raw_os_error())
+    }
+
+    /// The old service is only gone once every program looking at it (e.g. services.msc) lets go of it.
+    const MARKED_FOR_DELETE: i32 = 1072;
+
     /// Turn common Windows errors into plain instructions.
     fn explain(e: windows_service::Error) -> anyhow::Error {
-        let code = std::error::Error::source(&e)
-            .and_then(|s| s.downcast_ref::<std::io::Error>())
-            .and_then(|io| io.raw_os_error());
-        match code {
+        match windows_code(&e) {
             Some(5) => anyhow!(
                 "Access denied. Run this from a Command Prompt or PowerShell opened with \"Run as administrator\" \
                  (or use install-service.bat, which asks for it)."
             ),
             Some(1060) => anyhow!("The RTMP Relay service is not installed. Run: rtmp-relay.exe install"),
+            Some(MARKED_FOR_DELETE) => anyhow!(
+                "Windows is still removing the previous RTMP Relay service. Close the Services window and Task Manager, \
+                 then try again (restart Windows if that doesn't help)."
+            ),
             Some(1073) => anyhow!(
-                "The RTMP Relay service is already installed. To reinstall, run: rtmp-relay.exe uninstall, then install."
+                "The RTMP Relay service is already installed, from another folder. Run uninstall-service.bat (or \
+                 rtmp-relay.exe uninstall) in that folder first, then try again. To keep your settings, copy config.toml \
+                 from that folder to the new settings folder."
             ),
             _ => anyhow::Error::new(e),
         }
@@ -194,9 +204,16 @@ mod imp {
             account_name: Some(OsString::from(SERVICE_ACCOUNT)),
             account_password: None,
         };
-        let service = manager
-            .create_service(&info, ServiceAccess::CHANGE_CONFIG | ServiceAccess::START | ServiceAccess::QUERY_STATUS)
-            .map_err(explain)?;
+        let access = ServiceAccess::CHANGE_CONFIG | ServiceAccess::START | ServiceAccess::QUERY_STATUS;
+        let give_up = Instant::now() + Duration::from_secs(15);
+        let service = loop {
+            match manager.create_service(&info, access) {
+                Err(e) if windows_code(&e) == Some(MARKED_FOR_DELETE) && Instant::now() < give_up => {
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                r => break r.map_err(explain)?,
+            }
+        };
         service.set_description(DESCRIPTION)?;
         // Start shortly after boot, once networking is up.
         service.set_delayed_auto_start(true)?;
