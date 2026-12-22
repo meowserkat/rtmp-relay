@@ -20,6 +20,8 @@ Bug, security and performance review, a simpler installer and new instructions. 
 - Installer: no log file with the silent-install password unless asked for, and a settings folder that someone else
   created beforehand is taken over.
 ### Fixed
+- **Updating** with the installer took away all access to the existing settings files, so the service could not start.
+  Found by the new upgrade test.
 - **Clear log** could not empty the log file on Windows. It now also deletes the older `viewers.log.1`.
 - A viewer whose connection had stalled could not be kicked or blocked, and stayed connected with the broadcast off.
   Stalled connections are now also closed after 30 seconds.

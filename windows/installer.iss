@@ -200,31 +200,37 @@ begin
     RunRelay('uninstall', ExpandConstant('{tmp}\rtmp-relay-upgrade.log'));
 end;
 
+procedure Icacls(Params: String);
+var
+  Code: Integer;
+begin
+  if not Exec(ExpandConstant('{sys}\icacls.exe'), Params, '', SW_HIDE, ewWaitUntilTerminated, Code) then
+    Code := -1;
+  Log('icacls ' + Params + ' -> ' + IntToStr(Code));
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   Pw, LogFile: String;
-  Code, Ignored: Integer;
+  Code: Integer;
   Output: AnsiString;
   Lines: TArrayOfString;
 begin
   if CurStep <> ssPostInstall then
     Exit;
 
-  { Any Windows user may create folders in ProgramData. If this one was there before the first install, take it
-    over and drop whatever permissions it came with. }
-  if DirExists(DataDir) and (not FileExists(ConfigFile)) then
-  begin
-    Exec(ExpandConstant('{sys}\icacls.exe'), '"' + DataDir + '" /setowner *S-1-5-32-544 /T /Q',
-      '', SW_HIDE, ewWaitUntilTerminated, Ignored);
-    Exec(ExpandConstant('{sys}\icacls.exe'), '"' + DataDir + '" /reset /T /Q',
-      '', SW_HIDE, ewWaitUntilTerminated, Ignored);
-  end;
   ForceDirectories(DataDir);
   { Settings folder: only Administrators, SYSTEM and the service account (Local Service) may access it,
-    because config.toml holds stream keys and the viewer password. }
-  Exec(ExpandConstant('{sys}\icacls.exe'),
-    '"' + DataDir + '" /inheritance:r /grant:r *S-1-5-32-544:(OI)(CI)F *S-1-5-18:(OI)(CI)F *S-1-5-19:(OI)(CI)M /T /Q',
-    '', SW_HIDE, ewWaitUntilTerminated, Ignored);
+    because config.toml holds stream keys and the viewer password.
+    Any Windows user may create folders in ProgramData, so take it over first, and on a first install drop
+    whatever permissions it already had. }
+  Icacls('"' + DataDir + '" /setowner *S-1-5-32-544 /T /L /C /Q');
+  if not FileExists(ConfigFile) then
+    Icacls('"' + DataDir + '" /reset /Q');
+  Icacls('"' + DataDir + '" /inheritance:r /grant:r *S-1-5-32-544:(OI)(CI)F *S-1-5-18:(OI)(CI)F *S-1-5-19:(OI)(CI)M /Q');
+  { What is already inside inherits from the folder. Don't use /T on the line above instead: (OI)(CI) only works on
+    folders, and would leave the files of an earlier version with no permissions at all. }
+  Icacls('"' + DataDir + '\*" /reset /T /L /C /Q');
 
   { New install: write the chosen password; rtmp-relay replaces it with a hash on first start. }
   if not FileExists(ConfigFile) then
