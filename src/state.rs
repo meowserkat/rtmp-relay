@@ -472,6 +472,9 @@ pub struct AppState {
     deny_logged: Mutex<HashMap<IpAddr, Instant>>,
     /// Bumped when the viewer listener is rebound; open streams end.
     pub viewer_epoch: watch::Sender<u64>,
+    /// Bumped when every admin session is ended (e.g. the admin password changed); open admin
+    /// previews end, so a preview started with the old password can't keep playing.
+    pub admin_epoch: watch::Sender<u64>,
     pub viewer_server: Mutex<Option<JoinHandle<()>>>,
     pub rtmp_server: Mutex<Option<JoinHandle<()>>>,
     pub tls: Option<Arc<rustls::ServerConfig>>,
@@ -496,6 +499,7 @@ impl AppState {
         let logo = load_offline_image(&cfg.logo_image);
         let (status_tx, _) = watch::channel(cfg.initial_state);
         let (viewer_epoch, _) = watch::channel(0u64);
+        let (admin_epoch, _) = watch::channel(0u64);
         let (routing_tx, _) = watch::channel(0u64);
         let channels = cfg
             .streams
@@ -522,6 +526,7 @@ impl AppState {
             acl: RwLock::new(acl),
             deny_logged: Mutex::new(HashMap::new()),
             viewer_epoch,
+            admin_epoch,
             viewer_server: Mutex::new(None),
             rtmp_server: Mutex::new(None),
             tls,

@@ -1,6 +1,6 @@
 [package]
 name = "rtmp-relay"
-version = "0.0.21"
+version = "0.0.22"
 edition = "2021"
 description = "RTMP ingest (OBS) -> browser live stream (HTTP-FLV) with a web control panel"
 
@@ -10,6 +10,9 @@ tokio-stream = "0.1"
 axum = "0.8"
 rml_rtmp = "0.8"
 bytes = "1"
+# AMF0 decoding for RTMP. Pinned to our local fork (see [patch] below), which is the published
+# rml_amf0 0.3.0 plus a recursion-depth limit so a deeply nested value can't overflow the stack.
+rml_amf0 = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
@@ -38,3 +41,11 @@ sysinfo = { version = "0.33", default-features = false, features = ["system"] }
 [target.'cfg(windows)'.dependencies]
 # Windows service support (install / start / stop / run under the Service Control Manager)
 windows-service = "0.8"
+
+# rml_amf0 0.3.0 (used by rml_rtmp for RTMP AMF decoding) recurses once per nested object/array
+# level with no bound, so a deeply nested value received over RTMP could exhaust the stack and
+# abort the process. 0.3.0 is the latest published version, so we build against a local fork that
+# adds a nesting-depth limit and is otherwise byte-for-byte the published source. Remove this
+# patch (and vendor/rml_amf0) if a fixed upstream release appears.
+[patch.crates-io]
+rml_amf0 = { path = "vendor/rml_amf0" }

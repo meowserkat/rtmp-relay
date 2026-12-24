@@ -386,6 +386,9 @@ fn start_viewer_stream(
     let stopped = stop.clone();
     let mut status_rx = st.status_tx.subscribe();
     let mut epoch_rx = st.viewer_epoch.subscribe();
+    // An admin preview also ends when every admin session is ended (e.g. the password changed), so a
+    // preview started while signed in can't outlive the sign-in. Regular viewers ignore this.
+    let mut admin_epoch_rx = st.admin_epoch.subscribe();
     tokio::spawn(async move {
         let out = Output { st: st.clone(), tx, ctr };
         // The reasons to disconnect are watched next to the pump, not inside it: the pump can be stuck waiting
@@ -394,6 +397,7 @@ fn start_viewer_stream(
             _ = pump(&out, id, requested, first, preview) => {}
             _ = kick.notified() => stopped.store(true, Ordering::Relaxed),
             _ = epoch_rx.changed() => stopped.store(true, Ordering::Relaxed),
+            _ = admin_epoch_rx.changed(), if preview => stopped.store(true, Ordering::Relaxed),
             _ = status_rx.wait_for(|s| *s == BroadcastState::Off) => stopped.store(true, Ordering::Relaxed),
         }
         if let Some(id) = id {
@@ -953,6 +957,7 @@ async fn settings(State(st): St, Json(r): Json<SettingsReq>) -> Response {
             c.admin_password_hash = v;
             c.admin_password.clear();
             st.auth.end_all(); // everyone (including this browser) must sign in with the new password
+            st.admin_epoch.send_modify(|e| *e += 1); // and any open admin preview ends
         }
         if let Some(v) = r.trust_proxy_headers { c.trust_proxy_headers = v; }
         if let Some(v) = r.initial_state { c.initial_state = v; }
@@ -1324,6 +1329,49 @@ mod tests {
         }
         let c = st.cfg.read();
         assert_eq!((c.admin_bind.as_str(), c.viewer_bind.as_str()), ("0.0.0.0:8091", "0.0.0.0:8090"));
+    }
+
+    /// A deeply nested AMF0 value (as could arrive in an RTMP command) is rejected with an error
+    /// instead of recursing until the stack overflows and the process aborts.
+    #[test]
+    fn deeply_nested_amf0_is_rejected_not_fatal() {
+        use std::io::Cursor;
+        let mut bytes = vec![];
+        for _ in 0..5000 {
+            bytes.push(0x0a); // strict-array marker
+            bytes.extend_from_slice(&1u32.to_be_bytes()); // one element: another array
+        }
+        bytes.push(0x00); // a number...
+        bytes.extend_from_slice(&1.0f64.to_be_bytes());
+        assert!(rml_amf0::deserialize(&mut Cursor::new(bytes)).is_err());
+    }
+
+    /// An admin preview stops streaming once the admin password is changed (which ends every
+    /// session), so a preview opened while signed in can't keep playing afterwards.
+    #[tokio::test]
+    async fn changing_the_admin_password_ends_an_open_preview() {
+        let st = state(Config::default());
+        let cookie = login(&st, "203.0.113.1", &[], "test-password").await.cookie.unwrap();
+        let req = {
+            let mut req = Request::builder()
+                .method(Method::GET)
+                .uri("/api/preview.flv?stream=main")
+                .header("cookie", &cookie)
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(SocketAddr::new("203.0.113.1".parse().unwrap(), 5000)));
+            req
+        };
+        let res = admin_router(st.clone()).oneshot(req).await.unwrap();
+        assert_eq!(res.status(), 200);
+        // The preview body stays open while signed in.
+        let collect = tokio::spawn(axum::body::to_bytes(res.into_body(), 1 << 20));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!collect.is_finished(), "preview ended before the password changed");
+        // Changing the password ends all sessions; the open preview must end too.
+        admin(&st, &cookie, "/api/settings", json!({ "admin_password": "a-new-password" })).await;
+        let ended = tokio::time::timeout(Duration::from_secs(2), collect).await;
+        assert!(ended.is_ok(), "preview kept streaming after the password changed");
     }
 
     /// Everything a viewer has queued up is dropped, even if it isn't reading, when the broadcast goes off.

@@ -755,8 +755,6 @@ dependencies = [
 [[package]]
 name = "rml_amf0"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63551cfcd4d1f42733c190e4b58dd268b1eacb73410d9afbf62784aa12cac240"
 dependencies = [
  "byteorder",
  "thiserror",
@@ -779,7 +777,7 @@ dependencies = [
 
 [[package]]
 name = "rtmp-relay"
-version = "0.0.21"
+version = "0.0.22"
 dependencies = [
  "anyhow",
  "axum",
@@ -793,6 +791,7 @@ dependencies = [
  "rand 0.9.5",
  "rcgen",
  "ring",
+ "rml_amf0",
  "rml_rtmp",
  "rustls",
  "serde",

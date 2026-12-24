@@ -3,6 +3,16 @@
 Versioning is `MAJOR.MINOR.PATCH`. While the project is in early development it stays at `0.0.x`,
 where `x` is the number of change sets since the project started.
 
+## 0.0.22 — 2026-12-24
+Security review follow-up. Existing settings keep working.
+### Security
+- **RTMP ingest:** a malformed control message could previously make the server run out of memory and
+  restart. The decoder now rejects such a message and closes just that connection, so the service keeps
+  running. This came from the bundled AMF decoder (`rml_amf0`), which has no fixed release, so the program
+  now builds against a local copy of it with the limit added (`vendor/rml_amf0`); it is otherwise identical.
+- **Admin preview:** changing the admin password now also stops any stream preview that was already open,
+  matching the existing behaviour that a password change signs everyone out.
+
 ## 0.0.21 — 2026-12-24
 New look for the admin panel, the viewer page and the sign-in page. Only the pages changed; existing settings keep working.
 ### Changed
