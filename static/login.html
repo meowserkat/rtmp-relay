@@ -6,20 +6,23 @@
 <meta name="robots" content="noindex">
 <title>Stream Control · Sign in</title>
 <style>
-  :root { --bg:#0e1116; --panel:#161a21; --line:#262c35; --fg:#e6e8eb; --muted:#8b939e; --in:#4c8dff; --off:#e5484d; }
+  :root { --bg:#0a0a0a; --panel:#171717; --line:#2a2a2a; --line2:#404040; --fg:#fafafa; --muted:#a1a1a1; --accent:#3080ff; }
   * { box-sizing:border-box }
-  body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center; padding:16px;
-         background:var(--bg); color:var(--fg); font:14px/1.45 system-ui,-apple-system,Segoe UI,sans-serif }
-  form { width:100%; max-width:340px; background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:24px }
-  .logo { display:flex; justify-content:center; margin-bottom:14px }
+  html { color-scheme:dark }
+  body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center; padding:16px; color:var(--fg);
+         background:radial-gradient(rgba(255,255,255,.07) 1px, transparent 1.2px) center/18px 18px, var(--bg);
+         font:14px/1.45 Inter,"Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,sans-serif; -webkit-font-smoothing:antialiased }
+  form { width:100%; max-width:360px; background:var(--panel); border:1px solid var(--line); border-radius:20px; padding:28px; box-shadow:0 10px 30px rgba(0,0,0,.35) }
+  .logo { display:flex; justify-content:center; margin-bottom:16px }
   .logo img { height:44px; max-width:240px; object-fit:contain }
-  h1 { font-size:17px; margin:0 0 18px; text-align:center; font-weight:600 }
-  label { display:block; color:var(--muted); font-size:12px; margin:12px 0 4px }
-  input { width:100%; font:inherit; background:var(--bg); color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:9px 10px }
-  input:focus { outline:none; border-color:var(--in) }
-  button { width:100%; margin-top:18px; font:inherit; font-weight:600; background:var(--in); color:#fff; border:0; border-radius:6px; padding:10px; cursor:pointer }
+  h1 { font-size:19px; margin:0 0 20px; text-align:center; font-weight:600; letter-spacing:-.01em }
+  label { display:block; color:var(--muted); font-size:13px; margin:14px 0 5px }
+  input { width:100%; font:inherit; background:var(--bg); color:var(--fg); border:1px solid var(--line2); border-radius:10px; padding:10px 12px }
+  input:focus { outline:none; border-color:var(--accent); box-shadow:0 0 0 3px rgba(48,128,255,.25) }
+  button { width:100%; margin-top:20px; font:inherit; font-weight:600; background:var(--accent); color:#04122b; border:0; border-radius:10px; padding:11px; cursor:pointer; transition:background .15s }
+  button:hover { background:#51a2ff } button:focus-visible { outline:2px solid var(--fg); outline-offset:2px }
   button:disabled { opacity:.6; cursor:default }
-  .err { color:#ff8a8d; font-size:13px; margin-top:12px; min-height:1.2em; text-align:center }
+  .err { color:#ff6467; font-size:13px; margin-top:12px; min-height:1.2em; text-align:center }
   .hidden { display:none }
 </style>
 </head>

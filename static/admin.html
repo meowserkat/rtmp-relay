@@ -5,63 +5,127 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Stream Control</title>
 <style>
-  :root { --bg:#0e1116; --panel:#161a21; --line:#262c35; --fg:#e6e8eb; --muted:#8b939e;
-          --on:#2fbf71; --pause:#e0a526; --off:#e5484d; --in:#4c8dff; --out:#b07cff; }
+  /* Look: dark theme and stat/chart cards after BoardUI (boardui.com), charts after EvilCharts (evilcharts.com),
+     written as plain CSS and canvas so the panel stays one self-contained file. */
+  :root { --bg:#0a0a0a; --panel:#171717; --inner:#212121; --raised:#262626; --line:#2a2a2a; --line2:#404040;
+          --fg:#fafafa; --muted:#a1a1a1; --accent:#3080ff;
+          --on:#9ae600; --pause:#ffb900; --off:#ff6467;
+          --in:#3080ff; --out:#00ab98; --cpu:#e0692f; --proc:#8b7cf0; --viewers:#d4d4d4;
+          --shadow:0 1px 2px rgba(0,0,0,.18); --pop:0 10px 15px -3px rgba(0,0,0,.4),0 4px 6px -2px rgba(0,0,0,.3) }
   * { box-sizing:border-box }
-  body { margin:0; background:var(--bg); color:var(--fg); font:14px/1.45 system-ui,-apple-system,Segoe UI,sans-serif }
-  header { position:sticky; top:0; z-index:5; background:var(--bg); display:flex; justify-content:space-between; align-items:center;
-           padding:12px 20px; border-bottom:1px solid var(--line); gap:12px; flex-wrap:wrap }
-  h1 { font-size:16px; margin:0; font-weight:600; display:flex; align-items:center; gap:10px }
-  h2 { font-size:13px; text-transform:uppercase; letter-spacing:.06em; color:var(--muted); margin:0 0 12px; font-weight:600;
-       display:flex; align-items:center; gap:10px; padding-right:40px }
-  main { max-width:1200px; margin:0 auto; padding:16px 20px 40px; display:grid; gap:16px; grid-template-columns:repeat(12,1fr) }
-  .card { position:relative; background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:16px; grid-column:span 12; min-width:0 }
+  html { color-scheme:dark }
+  body { margin:0; background:var(--bg); color:var(--fg); font:14px/1.45 Inter,"Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,sans-serif;
+         -webkit-font-smoothing:antialiased }
+  :focus-visible { outline:2px solid var(--accent); outline-offset:2px }
+  .i { width:16px; height:16px; flex:none; fill:none; stroke:currentColor; stroke-width:2; stroke-linecap:round; stroke-linejoin:round }
+  header { position:sticky; top:0; z-index:5; background:rgba(10,10,10,.8); backdrop-filter:blur(12px); display:flex; justify-content:space-between;
+           align-items:center; padding:12px 24px; border-bottom:1px solid var(--line); gap:12px; flex-wrap:wrap }
+  h1 { font-size:16px; margin:0; font-weight:600; display:flex; align-items:center; gap:10px; flex-wrap:wrap }
+  h2 { font-size:15px; color:var(--fg); margin:0 0 14px; font-weight:600; display:flex; align-items:center; gap:10px; padding-right:40px; flex-wrap:wrap }
+  main { max-width:1280px; margin:0 auto; padding:20px 24px 48px; display:grid; gap:16px; grid-template-columns:repeat(12,minmax(0,1fr)) }
+  .card { position:relative; background:var(--panel); border:1px solid var(--line); border-radius:16px; padding:18px; grid-column:span 12; min-width:0; box-shadow:var(--shadow) }
   @media (min-width:900px) { .half { grid-column:span 6 } }
-  .tiles { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:10px; grid-column:span 12 }
-  .tile { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:10px 12px }
-  .tile .k { color:var(--muted); font-size:12px } .tile .v { font-size:20px; font-weight:600; font-variant-numeric:tabular-nums; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
-  .tile .s { color:var(--muted); font-size:12px; margin-top:2px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+
+  /* ---- stat tiles ---- */
+  .tiles { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:16px; grid-column:span 12 }
+  @media (max-width:980px) { .tiles { grid-template-columns:repeat(2,minmax(0,1fr)) } }
+  @media (max-width:560px) { .tiles { grid-template-columns:minmax(0,1fr) } }
+  .tile { display:flex; flex-direction:column; background:var(--panel); border:1px solid var(--line); border-radius:16px; padding:8px; box-shadow:var(--shadow);
+          transition:border-color .15s }
+  .tile:hover { border-color:var(--line2) }
+  .tile .top { display:flex; align-items:center; gap:10px; padding:6px 6px 0 }
+  .tile .ico { width:36px; height:36px; border-radius:10px; display:grid; place-items:center; flex:none; color:var(--c);
+               background:color-mix(in srgb, var(--c) 16%, transparent); box-shadow:inset 0 0 0 1px color-mix(in srgb, var(--c) 22%, transparent) }
+  .tile .ico .i { width:18px; height:18px }
+  .tile .k { color:var(--muted); font-size:13px; font-weight:500; flex:1; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+  .tile .v { font-size:28px; line-height:1.2; font-weight:600; letter-spacing:-.02em; padding:10px 6px 0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+  .tile .spark { height:48px; margin:6px 0 8px; padding:0 6px; flex:1 }
+  .tile canvas { width:100%; height:48px; display:block; cursor:crosshair }
+  .tile .note { color:var(--muted); font-size:13px }
+  .tile .s { display:flex; align-items:center; justify-content:space-between; gap:10px; background:var(--inner); border-radius:10px; padding:7px 10px; color:var(--muted); font-size:12.5px; min-height:33px }
+  .tile .s > span { white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+  .meter { flex:none; width:72px; height:6px; border-radius:99px; background:color-mix(in srgb, var(--c) 22%, transparent); overflow:hidden }
+  .meter i { display:block; height:100%; width:0; border-radius:99px; background:var(--c); transition:width .4s }
+
+  /* ---- buttons ---- */
   .ctl { display:flex; gap:8px; flex-wrap:wrap; align-items:center }
-  button { font:inherit; background:#1e242d; color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:7px 14px; cursor:pointer }
-  button:hover { border-color:#3a424e } button:disabled { opacity:.4; cursor:default }
-  button.state { min-width:90px; font-weight:600 }
-  button.state.active[data-s=on] { background:var(--on); border-color:var(--on); color:#06150d }
-  button.state.active[data-s=paused] { background:var(--pause); border-color:var(--pause); color:#1d1402 }
-  button.state.active[data-s=off] { background:var(--off); border-color:var(--off); color:#fff }
-  button.small { padding:3px 9px; font-size:12px }
-  button.danger { color:#ff8a8d }
-  button.toggled { border-color:var(--in); color:#bcd3ff }
-  .pill { display:inline-block; padding:2px 10px; border-radius:99px; font-weight:600; font-size:12px; letter-spacing:.05em }
-  .pill.on { background:rgba(47,191,113,.15); color:var(--on) } .pill.paused { background:rgba(224,165,38,.15); color:var(--pause) }
-  .pill.off { background:rgba(229,72,77,.15); color:var(--off) }
-  canvas { width:100%; height:90px; display:block }
-  .legend { display:flex; gap:14px; font-size:12px; color:var(--muted); margin-top:4px }
-  .legend i { display:inline-block; width:10px; height:3px; vertical-align:middle; margin-right:5px }
-  .graphs { display:grid; grid-template-columns:1fr 1fr; gap:16px } @media (max-width:700px) { .graphs { grid-template-columns:1fr } }
-  .graphs h3 { font-size:12px; color:var(--muted); font-weight:500; margin:0 0 6px }
-  table { width:100%; border-collapse:collapse; font-size:13px }
-  th, td { text-align:left; padding:7px 8px; border-bottom:1px solid var(--line); white-space:nowrap }
-  th { color:var(--muted); font-weight:500; background:var(--panel) }
+  button { font:inherit; font-weight:500; background:var(--raised); color:var(--fg); border:1px solid var(--line2); border-radius:10px; padding:7px 14px; cursor:pointer;
+           display:inline-flex; align-items:center; justify-content:center; gap:7px; box-shadow:var(--shadow); transition:background .15s,border-color .15s,color .15s }
+  button:hover { background:#303030; border-color:#525252 } button:disabled { opacity:.4; cursor:default }
+  .seg { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:3px }
+  button.state { min-width:84px; font-weight:600; background:transparent; border-color:transparent; color:var(--muted); box-shadow:none; padding:6px 12px; border-radius:9px }
+  button.state:hover { background:var(--raised); color:var(--fg) }
+  button.state .i { width:13px; height:13px; fill:currentColor }
+  button.state.active[data-s=on] { background:var(--on); color:#1a2e05 }
+  button.state.active[data-s=paused] { background:var(--pause); color:#2b1700 }
+  button.state.active[data-s=off] { background:var(--off); color:#2b0506 }
+  button.small { padding:4px 10px; font-size:12.5px; border-radius:8px }
+  button.danger { color:var(--off) }
+  button.danger:hover { background:rgba(255,100,103,.12); border-color:rgba(255,100,103,.45) }
+  button.toggled { border-color:var(--accent); background:rgba(48,128,255,.15); color:#bedbff }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#04122b }
+  button.primary:hover { background:#51a2ff; border-color:#51a2ff }
+  .pill { display:inline-flex; align-items:center; gap:6px; padding:2px 10px; border-radius:99px; font-weight:600; font-size:12px; white-space:nowrap; background:var(--raised); color:var(--muted) }
+  .pill.on, .pill.paused, .pill.off { --p:var(--on); background:color-mix(in srgb, var(--p) 14%, transparent); color:var(--p) }
+  .pill.paused { --p:var(--pause) } .pill.off { --p:var(--off) }
+  .pill.air { background:rgba(48,128,255,.18); color:#8ec5ff }
+  .pill.on::before, .pill.paused::before, .pill.off::before { content:''; width:6px; height:6px; border-radius:50%; background:currentColor }
+
+  /* ---- charts ---- */
+  .graphs { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px; grid-column:span 12 } @media (max-width:900px) { .graphs { grid-template-columns:minmax(0,1fr) } }
+  .graphs .card { grid-column:auto }
+  .chead { display:flex; justify-content:space-between; align-items:center; gap:10px; margin-bottom:12px }
+  .chead h2 { margin:0; padding:0 }
+  .legend { display:flex; gap:28px; flex-wrap:wrap; margin-bottom:12px }
+  .legend .n { font-size:24px; line-height:1.2; font-weight:600; letter-spacing:-.02em }
+  .legend .l { display:flex; align-items:center; gap:7px; font-size:13px; color:var(--muted) }
+  .legend i { width:10px; height:10px; border-radius:3px; flex:none }
+  .plot { position:relative; overflow:clip; overflow-clip-margin:6px }
+  .plot canvas { width:100%; height:210px; display:block; cursor:crosshair; border-radius:8px }
+  .tip { position:absolute; top:6px; left:0; z-index:2; pointer-events:none; min-width:150px; padding:8px 11px; border-radius:10px; font-size:12.5px;
+         background:rgba(33,33,33,.7); backdrop-filter:blur(8px); border:1px solid var(--line2); box-shadow:var(--pop); opacity:0; transition:opacity .15s }
+  .tip.show { opacity:1 }
+  .tip .t { color:var(--muted); margin-bottom:4px }
+  .tip .r { display:flex; align-items:center; gap:7px; color:var(--muted); white-space:nowrap }
+  .tip .r i { width:12px; height:3px; border-radius:2px } .tip .r b { margin-left:auto; padding-left:14px; color:var(--fg); font-weight:600; font-variant-numeric:tabular-nums }
+
+  /* ---- tables ---- */
+  table { width:100%; border-collapse:collapse; font-size:13px; font-variant-numeric:tabular-nums }
+  th, td { text-align:left; padding:10px 12px; border-bottom:1px solid var(--line); white-space:nowrap }
+  th { color:var(--muted); font-weight:500; font-size:12.5px; background:var(--inner); padding:8px 12px }
+  tbody tr:last-child td { border-bottom:0 }
+  tbody tr { transition:background .15s } tbody tr:hover { background:rgba(255,255,255,.025) }
   td.ua { white-space:normal; color:var(--muted); max-width:320px; overflow:hidden; text-overflow:ellipsis }
-  .scroll { overflow-x:auto }
-  .logbox { max-height:372px; overflow:auto; border:1px solid var(--line); border-radius:8px }
+  td .acts { display:flex; gap:6px; justify-content:flex-end }
+  .scroll, .logbox { overflow:auto; border:1px solid var(--line); border-radius:12px }
+  .logbox { max-height:372px }
   .logbox th { position:sticky; top:0; z-index:1 }
-  label { display:block; color:var(--muted); font-size:12px; margin:10px 0 4px }
+
+  /* ---- forms ---- */
+  label { display:block; color:var(--muted); font-size:12.5px; margin:12px 0 5px }
   input[type=text], input[type=password], textarea, select { width:100%; font:inherit; background:var(--bg); color:var(--fg);
-         border:1px solid var(--line); border-radius:6px; padding:7px 9px }
-  textarea { min-height:110px; font-family:ui-monospace,Menlo,Consolas,monospace; font-size:13px }
-  .row { display:grid; grid-template-columns:1fr 1fr; gap:12px } @media (max-width:600px) { .row { grid-template-columns:1fr } }
-  .check { display:flex; align-items:center; gap:8px; color:var(--fg); font-size:13px; margin-top:10px }
+         border:1px solid var(--line2); border-radius:10px; padding:8px 11px; transition:border-color .15s }
+  input[type=text]:focus, input[type=password]:focus, textarea:focus { outline:none; border-color:var(--accent); box-shadow:0 0 0 3px rgba(48,128,255,.25) }
+  ::placeholder { color:#7c7c7c }
+  /* check boxes look like switches */
+  input[type=checkbox] { appearance:none; flex:none; width:34px; height:20px; margin:0; border-radius:99px; background:#525252; position:relative; cursor:pointer; transition:background .15s }
+  input[type=checkbox]::after { content:''; position:absolute; top:3px; left:3px; width:14px; height:14px; border-radius:50%; background:#fff; transition:transform .15s }
+  input[type=checkbox]:checked { background:var(--accent) } input[type=checkbox]:checked::after { transform:translateX(14px) }
+  textarea { min-height:110px; font-family:ui-monospace,Menlo,Consolas,monospace; font-size:13px; resize:vertical }
+  .row { display:grid; grid-template-columns:1fr 1fr; gap:12px; align-items:end } @media (max-width:600px) { .row { grid-template-columns:1fr } }
+  .check { display:flex; align-items:center; gap:10px; color:var(--fg); font-size:13px; margin-top:14px }
   .mono { font-family:ui-monospace,Menlo,Consolas,monospace; font-size:12.5px }
   .muted { color:var(--muted) } .warn { color:var(--pause) }
   .hidden { display:none !important }
-  #toast { position:fixed; bottom:16px; right:16px; z-index:20; background:#222a35; border:1px solid var(--line); padding:10px 14px; border-radius:8px; opacity:0; transition:opacity .2s; pointer-events:none }
-  #toast.show { opacity:1 }
+  a { color:var(--fg) }
+  #toast { position:fixed; bottom:20px; right:20px; z-index:20; background:var(--raised); border:1px solid var(--line2); padding:11px 16px; border-radius:12px;
+           box-shadow:var(--pop); opacity:0; transform:translateY(6px); transition:opacity .2s,transform .2s; pointer-events:none }
+  #toast.show { opacity:1; transform:none }
 
   /* ---- locks ---- */
-  .lock { position:absolute; top:10px; right:10px; width:30px; height:30px; padding:0; display:grid; place-items:center;
-          border-radius:7px; background:transparent; border:1px solid transparent; color:var(--muted) }
-  .lock:hover { border-color:var(--line); color:var(--fg) }
+  .lock { position:absolute; top:12px; right:12px; width:32px; height:32px; padding:0; display:grid; place-items:center;
+          border-radius:9px; background:transparent; border:1px solid transparent; color:var(--muted); box-shadow:none }
+  .lock:hover { border-color:var(--line2); color:var(--fg) }
   .lock svg { width:17px; height:17px }
   .lock .ic-open { display:none }
   .locked > .lock { color:var(--pause) }
@@ -69,35 +133,36 @@
   :not(.locked) > .lock .ic-open { display:block }
   .lock.inline { position:static }
   /* Everything inside a locked widget is inert except the lock itself and harmless (.safe) controls */
-  .locked :is(button, input, textarea, select, a.act):not(.lock):not(.safe) { pointer-events:none; opacity:.4 }
-  .locked .lockhint { display:inline }
-  .lockhint { display:none; font-size:11px; color:var(--pause); text-transform:none; letter-spacing:0; font-weight:500 }
+  .locked :is(button, input, textarea, select, a.act):not(.lock):not(.safe) { pointer-events:none; opacity:.45 }
+  .locked button.state.active { opacity:.85 !important }
+  .locked .lockhint { display:inline-flex }
+  .lockhint { display:none; font-size:11.5px; color:var(--pause); background:rgba(255,185,0,.12); border-radius:99px; padding:1px 8px; font-weight:500 }
 
   /* ---- settings drawer ---- */
-  .drawer-bg { position:fixed; inset:0; background:rgba(0,0,0,.5); z-index:10 }
-  .drawer { position:fixed; top:0; right:0; bottom:0; width:min(380px,100vw); background:var(--panel); border-left:1px solid var(--line);
-            z-index:11; padding:16px; overflow:auto; transform:translateX(100%); transition:transform .2s }
-  .drawer.open { transform:none }
+  .drawer-bg { position:fixed; inset:0; background:rgba(0,0,0,.6); backdrop-filter:blur(2px); z-index:10 }
+  .drawer { position:fixed; top:0; right:0; bottom:0; width:min(400px,100vw); background:var(--bg); border-left:1px solid var(--line);
+            z-index:11; padding:18px; overflow:auto; transform:translateX(100%); visibility:hidden; transition:transform .2s,visibility .2s }
+  .drawer.open { transform:none; visibility:visible }
   .drawer h1 { justify-content:space-between; margin-bottom:16px }
-  .drawer .card { padding:14px }
-  .thumb { width:200px; aspect-ratio:16/9; background:#000; border:1px solid var(--line); border-radius:6px; overflow:hidden;
+  .drawer .card { padding:16px }
+  .thumb { width:200px; aspect-ratio:16/9; background:#000; border:1px solid var(--line); border-radius:10px; overflow:hidden;
            display:flex; align-items:center; justify-content:center; font-size:12px }
   .thumb img { width:100%; height:100%; object-fit:contain }
   /* collapsible settings-menu sections */
-  .drawer .card > h2 { cursor:pointer; user-select:none; margin-bottom:12px }
-  .drawer .card > h2::before { content:'▸'; display:inline-block; width:10px; transition:transform .15s; color:var(--muted) }
-  .drawer .card:not(.collapsed) > h2::before { transform:rotate(90deg) }
+  .drawer .card > h2 { cursor:pointer; user-select:none; margin-bottom:12px; font-size:14px }
+  .drawer .card > h2::before { content:''; width:7px; height:7px; margin:0 3px 0 1px; border:solid var(--muted); border-width:2px 2px 0 0; border-radius:1px; transform:rotate(45deg); transition:transform .15s }
+  .drawer .card:not(.collapsed) > h2::before { transform:rotate(135deg) }
   .drawer .card.collapsed > h2 { margin-bottom:0 }
   .drawer .card.collapsed > :not(h2):not(.lock) { display:none !important }
   /* info bubble */
   .info-wrap { position:relative; display:inline-flex }
-  .info { width:20px; height:20px; padding:0; border-radius:50%; font:italic 600 12px Georgia,serif; display:grid; place-items:center;
-          color:var(--muted); text-transform:none }
-  .info:hover, .info[aria-expanded=true] { color:var(--fg); border-color:var(--in) }
-  .popover { position:absolute; top:28px; left:0; z-index:8; width:min(360px,80vw); background:#1c222b; border:1px solid #333b47;
-             border-radius:8px; padding:12px 14px; box-shadow:0 8px 24px rgba(0,0,0,.4); color:var(--fg); font-size:13px; font-weight:400;
-             text-transform:none; letter-spacing:0; line-height:1.5; white-space:normal }
+  .info { width:20px; height:20px; padding:0; border-radius:50%; font:italic 600 12px Georgia,serif; color:var(--muted) }
+  .info:hover, .info[aria-expanded=true] { color:var(--fg); border-color:var(--accent) }
+  .popover { position:absolute; top:28px; left:0; z-index:8; width:min(360px,76vw); background:var(--inner); border:1px solid var(--line2);
+             border-radius:12px; padding:14px 16px; box-shadow:var(--pop); color:var(--fg); font-size:13px; font-weight:400; line-height:1.5; white-space:normal }
   .popover .mono { word-break:break-all }
+  @media (max-width:600px) { header { padding:10px 14px } main { padding:14px 14px 40px } }
+  @media (prefers-reduced-motion:reduce) { * { transition:none !important; animation:none !important } }
 </style>
 </head>
 <body>
@@ -112,34 +177,52 @@
   <h1><img id="hdrLogo" class="hidden" alt="" style="height:32px;max-width:200px;object-fit:contain">Stream Control <span id="statePill" class="pill">—</span>
     <span id="hostClock" class="mono muted" style="font-weight:400;font-size:12.5px"></span></h1>
   <div class="ctl">
-    <div class="ctl lockable" data-lock="broadcast" style="position:relative;gap:6px">
-      <button class="state" data-s="on">▶ On</button>
-      <button class="state" data-s="paused">❚❚ Pause</button>
-      <button class="state" data-s="off">■ Off</button>
+    <div class="ctl seg lockable" data-lock="broadcast" style="position:relative;gap:2px">
+      <button class="state" data-s="on"><svg class="i" viewBox="0 0 24 24"><path d="M7 4v16l13-8z"/></svg>On</button>
+      <button class="state" data-s="paused"><svg class="i" viewBox="0 0 24 24"><path d="M7 5v14M17 5v14" stroke-width="5"/></svg>Pause</button>
+      <button class="state" data-s="off"><svg class="i" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>Off</button>
       <span class="lock-slot"></span>
     </div>
-    <button id="graphsBtn" class="safe">📈 Graphs</button>
-    <button id="menuBtn" class="safe">⚙ Settings</button>
-    <button id="logoutBtn" class="safe" title="Sign out of the admin panel">⏻ Sign out</button>
+    <button id="graphsBtn" class="safe"><svg class="i" viewBox="0 0 24 24"><path d="M3 3v18h18M7 15l4-5 4 3 5-7"/></svg>Graphs</button>
+    <button id="menuBtn" class="safe"><svg class="i" viewBox="0 0 24 24"><path d="M4 7h10m4 0h2M4 17h2m4 0h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></svg>Settings</button>
+    <button id="logoutBtn" class="safe" title="Sign out of the admin panel"><svg class="i" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/></svg>Sign out</button>
   </div>
 </header>
 
 <main>
   <section class="tiles">
-    <div class="tile"><div class="k">Viewers now</div><div class="v" id="tViewers">0</div><div class="s" id="tPeak">peak 0</div></div>
-    <div class="tile"><div class="k">Inbound (OBS)</div><div class="v" id="tIn">0</div><div class="s" id="tInTot">kbps</div></div>
-    <div class="tile"><div class="k">Outbound (viewers)</div><div class="v" id="tOut">0</div><div class="s" id="tOutTot">kbps</div></div>
-    <div class="tile"><div class="k">On air (main feed)</div><div class="v" id="tPub">—</div><div class="s" id="tPubInfo">—</div></div>
-    <div class="tile"><div class="k">System CPU</div><div class="v" id="tCpu">0%</div><div class="s" id="tCores">—</div></div>
-    <div class="tile"><div class="k">Server process</div><div class="v" id="tProc">0%</div><div class="s" id="tMem">—</div></div>
+    <div class="tile" style="--c:var(--viewers)">
+      <div class="top"><span class="ico"><svg class="i" viewBox="0 0 24 24"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg></span><span class="k">Viewers now</span></div>
+      <div class="v" id="tViewers">0</div><div class="spark"><canvas id="kViewers"></canvas></div><div class="s"><span id="tPeak">peak 0</span></div></div>
+    <div class="tile" style="--c:var(--in)">
+      <div class="top"><span class="ico"><svg class="i" viewBox="0 0 24 24"><path d="M12 4v11m-5-5 5 5 5-5M5 20h14"/></svg></span><span class="k">Inbound (OBS)</span></div>
+      <div class="v" id="tIn">0</div><div class="spark"><canvas id="kIn"></canvas></div><div class="s"><span id="tInTot">0 B total</span></div></div>
+    <div class="tile" style="--c:var(--out)">
+      <div class="top"><span class="ico"><svg class="i" viewBox="0 0 24 24"><path d="M12 15V4M7 9l5-5 5 5M5 20h14"/></svg></span><span class="k">Outbound (viewers)</span></div>
+      <div class="v" id="tOut">0</div><div class="spark"><canvas id="kOut"></canvas></div><div class="s"><span id="tOutTot">0 B total</span></div></div>
+    <div class="tile" style="--c:var(--accent)">
+      <div class="top"><span class="ico"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="2"/><path d="M7.8 16.2a6 6 0 0 1 0-8.4m8.4 0a6 6 0 0 1 0 8.4M4.9 19.1a10 10 0 0 1 0-14.2m14.2 0a10 10 0 0 1 0 14.2"/></svg></span><span class="k">On air (main feed)</span><span id="tPubPill" class="pill">—</span></div>
+      <div class="v" id="tPub">—</div><div class="spark note" id="tPubNote"></div><div class="s"><span id="tPubInfo">—</span></div></div>
+    <div class="tile" style="--c:var(--cpu)">
+      <div class="top"><span class="ico"><svg class="i" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4m6-4v4M9 18v4m6-4v4M2 9h4m-4 6h4m12-6h4m-4 6h4"/></svg></span><span class="k">System CPU</span></div>
+      <div class="v" id="tCpu">0%</div><div class="spark"><canvas id="kCpu"></canvas></div><div class="s"><span id="tCores">—</span><span class="meter" title="Memory in use"><i id="tMemBar"></i></span></div></div>
+    <div class="tile" style="--c:var(--proc)">
+      <div class="top"><span class="ico"><svg class="i" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg></span><span class="k">Server process</span></div>
+      <div class="v" id="tProc">0%</div><div class="spark"><canvas id="kProc"></canvas></div><div class="s"><span id="tMem">—</span></div></div>
   </section>
 
-  <section class="card hidden" id="graphsCard">
-    <div class="graphs">
-      <div><h3>Bandwidth · last 2 min</h3><canvas id="chart"></canvas>
-        <div class="legend"><span><i style="background:var(--in)"></i>Inbound</span><span><i style="background:var(--out)"></i>Outbound</span></div></div>
-      <div><h3>CPU · last 2 min</h3><canvas id="cpuChart"></canvas>
-        <div class="legend"><span><i style="background:var(--pause)"></i>System</span><span><i style="background:var(--on)"></i>rtmp-relay</span></div></div>
+  <section class="graphs hidden" id="graphsCard">
+    <div class="card">
+      <div class="chead"><h2>Bandwidth</h2><span class="pill">Last 2 min</span></div>
+      <div class="legend"><div><div class="n" id="gIn">0</div><div class="l"><i style="background:var(--in)"></i>Inbound</div></div>
+        <div><div class="n" id="gOut">0</div><div class="l"><i style="background:var(--out)"></i>Outbound</div></div></div>
+      <div class="plot"><canvas id="chart" tabindex="0" role="img"></canvas><div class="tip" aria-live="polite"></div></div>
+    </div>
+    <div class="card">
+      <div class="chead"><h2>CPU</h2><span class="pill">Last 2 min</span></div>
+      <div class="legend"><div><div class="n" id="gCpu">0%</div><div class="l"><i style="background:var(--cpu)"></i>System</div></div>
+        <div><div class="n" id="gProc">0%</div><div class="l"><i style="background:var(--proc)"></i>rtmp-relay</div></div></div>
+      <div class="plot"><canvas id="cpuChart" tabindex="0" role="img"></canvas><div class="tip" aria-live="polite"></div></div>
     </div>
   </section>
 
@@ -168,7 +251,7 @@
       Show stream picker to viewers <span class="muted" id="pickerNote"></span></label>
     <div class="ctl" style="margin-top:12px">
       <input type="text" id="newStream" placeholder="new stream name (e.g. cam2)" style="max-width:260px">
-      <button id="addStream">Add stream</button>
+      <button id="addStream" class="primary">Add stream</button>
     </div>
   </section>
 
@@ -176,7 +259,7 @@
     <h2>Preview: <span id="previewName" style="color:var(--fg)"></span>
       <button class="small safe" id="previewClose">Close</button>
       <button class="small" id="previewTake">Take to main feed</button></h2>
-    <div style="aspect-ratio:16/9;max-width:640px;background:#000;border-radius:8px;overflow:hidden">
+    <div style="aspect-ratio:16/9;max-width:640px;background:#000;border-radius:12px;overflow:hidden">
       <video id="previewVideo" muted playsinline controls style="width:100%;height:100%"></video>
     </div>
   </section>
@@ -196,7 +279,7 @@
       <div><label>Whitelist (one IP or CIDR per line)</label><textarea id="wl" placeholder="203.0.113.7&#10;192.168.1.0/24"></textarea></div>
       <div><label>Blacklist (always denied)</label><textarea id="bl" placeholder="198.51.100.23"></textarea></div>
     </div>
-    <div class="ctl" style="margin-top:12px"><button id="saveAcl">Save access lists</button></div>
+    <div class="ctl" style="margin-top:12px"><button id="saveAcl" class="primary">Save access lists</button></div>
     <p class="muted" style="margin:10px 0 0;font-size:12px">Saving disconnects viewers the new lists no longer allow. The admin panel is not affected.</p>
   </section>
 
@@ -220,13 +303,13 @@
       <input type="password" id="sViewerPw" placeholder="New viewer password" autocomplete="new-password">
       <div class="ctl"><button id="setPw">Set password</button><button id="clearPw" class="danger">Make public</button></div>
     </div>
-    <div class="ctl" style="margin-top:12px"><button id="saveSettings">Save settings</button></div>
+    <div class="ctl" style="margin-top:12px"><button id="saveSettings" class="primary">Save settings</button></div>
   </section>
 
   <section class="card lockable" data-lock="log">
     <h2>Viewer log <span class="lockhint">locked</span>
-      <a href="api/log/download" class="muted safe" style="font-size:12px;text-transform:none;letter-spacing:0">download full log</a>
-      <button class="small danger" id="clearLog" style="text-transform:none;letter-spacing:0">Clear log</button></h2>
+      <a href="api/log/download" class="muted safe" style="font-size:12px">download full log</a>
+      <button class="small danger" id="clearLog">Clear log</button></h2>
     <div class="logbox"><table>
       <thead><tr><th>Time <span class="muted" id="logTz"></span></th><th>Event</th><th>IP</th><th>Duration</th><th>Bytes</th><th>Detail</th><th></th></tr></thead>
       <tbody id="log"><tr><td colspan="7" class="muted">Empty</td></tr></tbody>
@@ -237,7 +320,7 @@
 <!-- settings drawer -->
 <div id="drawerBg" class="drawer-bg hidden"></div>
 <aside id="drawer" class="drawer" aria-hidden="true">
-  <h1>Settings <button class="small safe" id="drawerClose">✕</button></h1>
+  <h1>Settings <button class="small safe" id="drawerClose" aria-label="Close settings">✕</button></h1>
   <section class="card lockable" data-lock="offline">
     <h2>Offline image <span class="lockhint">locked</span></h2>
     <p class="muted" style="margin:0 0 10px;font-size:12px">Shown to viewers when the stream is offline, off or paused. PNG, JPEG, GIF or WebP, max 15 MB, 16:9 looks best.</p>
@@ -316,7 +399,7 @@ const $ = id => document.getElementById(id);
 let last = null, formsLoaded = false;
 
 // ---------- utils ----------
-function toast(msg, err) { const t = $('toast'); t.textContent = msg; t.style.color = err ? '#ff8a8d' : ''; t.classList.add('show'); clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove('show'), 3000); }
+function toast(msg, err) { const t = $('toast'); t.textContent = msg; t.style.color = err ? 'var(--off)' : ''; t.classList.add('show'); clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove('show'), 3000); }
 // Any API call answered "signed out" (session expired, password changed) goes to the sign-in page.
 const _fetch = window.fetch.bind(window);
 window.fetch = async (...a) => {
@@ -337,6 +420,7 @@ const pct = v => v.toFixed(0) + '%';
 // Server timestamps are already in the HOST's time zone ("2026-11-03T19:17:05.123-06:00").
 // Show them as-is in 24-hour form instead of converting to the browser's zone.
 const hostTime = t => { const m = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})/.exec(t || ''); return m ? `${m[1]} ${m[2]}` : esc(t); };
+const setRows = (id, html) => { const t = $(id); if (t._html !== html) { t._html = html; t.innerHTML = html; } };
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const hostOf = bind => { const h = bind.replace(/:\d+$/, ''); return (h === '0.0.0.0' || h === '[::]') ? location.hostname : h; };
 const portOf = bind => bind.split(':').pop();
@@ -359,27 +443,109 @@ document.querySelectorAll('.lockable').forEach(el => {
   btn.onclick = () => { const v = !el.classList.contains('locked'); store.set(key, v); apply(v); };
 });
 
-// ---------- graphs (toggle) ----------
-function setGraphs(on) { $('graphsCard').classList.toggle('hidden', !on); $('graphsBtn').classList.toggle('toggled', on); store.set('graphs', on); if (on && last) drawAll(last); }
-$('graphsBtn').onclick = () => setGraphs($('graphsCard').classList.contains('hidden'));
-setGraphs(store.get('graphs', false));
+// ---------- charts ----------
+// History arrays hold one sample per second, newest last, at most SPAN of them.
+const SPAN = 120, css = getComputedStyle(document.documentElement), color = v => css.getPropertyValue(v).trim();
+const fade = (hex, a) => hex + Math.round(a * 255).toString(16).padStart(2, '0');
+const ago = n => n ? n + ' s ago' : 'now';
+function prepare(c) {
+  const dpr = devicePixelRatio || 1, w = c.clientWidth, h = c.clientHeight;
+  if (!w || !h) return null;
+  const W = Math.round(w * dpr), H = Math.round(h * dpr);
+  if (c.width !== W || c.height !== H) { c.width = W; c.height = H; }
+  const g = c.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, w, h);
+  return { g, w, h };
+}
+// Monotone cubic curve: smooth, but never higher or lower than the samples it joins.
+function curve(g, p) {
+  const n = p.length; g.moveTo(p[0][0], p[0][1]);
+  const d = [], m = [];
+  for (let i = 0; i < n - 1; i++) d.push((p[i+1][1] - p[i][1]) / (p[i+1][0] - p[i][0]));
+  for (let i = 0; i < n; i++) {
+    const a = d[i-1], b = d[i];
+    m.push(a === undefined ? b : b === undefined ? a : a * b <= 0 ? 0 : 2 * a * b / (a + b));
+  }
+  for (let i = 0; i < n - 1; i++) {
+    const s = (p[i+1][0] - p[i][0]) / 3;
+    g.bezierCurveTo(p[i][0] + s, p[i][1] + m[i] * s, p[i+1][0] - s, p[i+1][1] - m[i+1] * s, p[i+1][0], p[i+1][1]);
+  }
+}
+// One series: soft gradient area, line with a light glow, dot on the newest or the hovered sample.
+function series(g, p, base, col, o) {
+  if (p.length > 1) {
+    const top = Math.min(...p.map(q => q[1])), grad = g.createLinearGradient(0, top, 0, base);
+    grad.addColorStop(0, fade(col, o.fill)); grad.addColorStop(1, fade(col, 0));
+    g.beginPath(); curve(g, p); g.lineTo(p[p.length-1][0], base); g.lineTo(p[0][0], base); g.closePath(); g.fillStyle = grad; g.fill();
+    g.save(); g.beginPath(); curve(g, p); g.strokeStyle = col; g.lineWidth = o.width; g.lineJoin = g.lineCap = 'round';
+    if (o.glow) { g.shadowColor = fade(col, .6); g.shadowBlur = o.glow; }
+    g.stroke(); g.restore();
+  }
+  const e = p[o.at]; if (!e) return;
+  g.beginPath(); g.arc(e[0], e[1], o.dot, 0, 7); g.fillStyle = col; g.fill(); g.lineWidth = 2; g.strokeStyle = color('--panel'); g.stroke();
+}
+// A round axis maximum with room above the highest sample.
+function niceMax(v) { const e = 10 ** Math.floor(Math.log10(v)); return [1, 2, 4, 5, 10].find(k => k * e >= v) * e; }
 
-function drawChart(a, b, id, fixedMax, fmt, colA, colB) {
-  const c = $(id), dpr = devicePixelRatio || 1, w = c.clientWidth, h = c.clientHeight;
-  if (!w) return;
-  c.width = w * dpr; c.height = h * dpr; const g = c.getContext('2d'); g.scale(dpr, dpr); g.clearRect(0, 0, w, h);
-  const max = fixedMax ?? Math.max(100, ...a, ...b) * 1.15, cs = getComputedStyle(document.body);
-  g.strokeStyle = cs.getPropertyValue('--line'); g.fillStyle = cs.getPropertyValue('--muted'); g.font = '10px system-ui'; g.lineWidth = 1;
-  for (let i = 0; i <= 2; i++) { const y = h - 10 - (h - 18) * i / 2; g.beginPath(); g.moveTo(0, y); g.lineTo(w, y); g.stroke(); g.fillText(fmt(max * i / 2), 4, y - 2); }
-  const line = (d, col) => { if (!d.length) return; g.strokeStyle = col; g.lineWidth = 1.5; g.beginPath();
-    d.forEach((v, i) => { const x = w - (d.length - 1 - i) * (w / 119), y = h - 10 - (h - 18) * v / max; i ? g.lineTo(x, y) : g.moveTo(x, y); }); g.stroke(); };
-  line(a, cs.getPropertyValue(colA)); line(b, cs.getPropertyValue(colB));
+const hover = {};   // canvas id -> hovered age in seconds (0 = now)
+const axisKbps = k => k >= 1000 ? +(k / 1000).toFixed(2) + ' Mbps' : +k.toFixed(0) + ' kbps';
+function drawChart(id, lines, fixedMax, fmt, axis) {
+  const c = $(id), tip = c.nextElementSibling, r = prepare(c); if (!r) return;
+  const { g, w, h } = r, L = 62, R = 8, T = 10, B = h - 24, n = lines[0].data.length;
+  const max = fixedMax ?? niceMax(Math.max(100, ...lines.flatMap(l => l.data)) * 1.05);
+  const X = i => w - R - (n - 1 - i) * (w - L - R) / (SPAN - 1), Y = v => B - (B - T) * Math.min(v, max) / max;
+  g.fillStyle = 'rgba(255,255,255,.07)';                                   // dotted background
+  for (let x = L + 6; x < w - R; x += 14) for (let y = T + 6; y < B; y += 14) { g.beginPath(); g.arc(x, y, .9, 0, 7); g.fill(); }
+  g.font = '11px "Segoe UI",system-ui,sans-serif'; g.lineWidth = 1; g.strokeStyle = color('--line'); g.fillStyle = color('--muted');
+  g.textAlign = 'right'; g.textBaseline = 'middle';
+  for (let i = 0; i <= 4; i += 2) { const y = Math.round(Y(max * i / 4)) + .5; g.beginPath(); g.moveTo(L, y); g.lineTo(w - R, y); g.stroke(); g.fillText(axis(max * i / 4), L - 8, y); }
+  g.textBaseline = 'alphabetic';
+  [[120, '2 min ago', 'left'], [60, '1 min ago', 'center'], [0, 'now', 'right']].forEach(([s, t, a]) => { g.textAlign = a; g.fillText(t, w - R - s * (w - L - R) / SPAN, h - 5); });
+  const age = hover[id] == null ? null : Math.min(hover[id], n - 1), at = n - 1 - (age ?? 0);
+  if (age != null && n) { g.save(); g.setLineDash([3, 3]); g.strokeStyle = '#737373'; g.beginPath(); g.moveTo(X(at), T); g.lineTo(X(at), B); g.stroke(); g.restore(); }
+  lines.forEach(l => series(g, l.data.map((v, i) => [X(i), Y(v)]), B, color(l.col), { fill:.22, width:2, glow:8, dot:4, at }));
+  c.setAttribute('aria-label', lines.map(l => l.name + ' ' + fmt(l.data[n-1] || 0)).join(', ') + '. Use the left and right arrow keys to read earlier values.');
+  tip.classList.toggle('show', age != null && n > 0);
+  if (age != null && n) {
+    tip.innerHTML = `<div class="t">${ago(age)}</div>` + lines.map(l => `<div class="r"><i style="background:var(${l.col})"></i>${l.name}<b>${fmt(l.data[at])}</b></div>`).join('');
+    const tw = tip.offsetWidth, x = X(at);
+    tip.style.left = (x - tw - 12 >= 0 ? x - tw - 12 : Math.min(x + 12, w - tw)) + 'px';
+  }
+}
+// Stat tile: small trend line. Pointing at it shows that second's value in the tile.
+function drawSpark(id, valueId, data, col, fmt, floor) {
+  const r = prepare($(id)), n = data.length, age = hover[id] == null ? null : Math.min(hover[id], n - 1);
+  $(valueId).textContent = n ? fmt(data[n - 1 - (age ?? 0)]) : fmt(0);
+  if (age) { const s = document.createElement('span'); s.className = 'note'; s.style.cssText = 'font-weight:400;letter-spacing:0;margin-left:8px'; s.textContent = ago(age); $(valueId).append(s); }
+  if (!r || !n) return;
+  const { g, w, h } = r, max = Math.max(floor, ...data) * 1.1, X = i => w - 6 - (n - 1 - i) * (w - 6) / (SPAN - 1), Y = v => h - 3 - (h - 10) * v / max;
+  if (age != null) { g.strokeStyle = '#737373'; g.lineWidth = 1; g.beginPath(); g.moveTo(X(n - 1 - age), 0); g.lineTo(X(n - 1 - age), h); g.stroke(); }
+  series(g, data.map((v, i) => [X(i), Y(v)]), h, color(col), { fill:.2, width:1.5, glow:0, dot:4, at:n - 1 - (age ?? 0) });
 }
 function drawAll(s) {
+  const r = s.rates, cpu1 = v => v.toFixed(1) + '%';
+  drawSpark('kViewers', 'tViewers', r.viewer_history, '--viewers', String, 4);
+  drawSpark('kIn', 'tIn', r.in_history, '--in', fmtKbps, 100);
+  drawSpark('kOut', 'tOut', r.out_history, '--out', fmtKbps, 100);
+  drawSpark('kCpu', 'tCpu', r.cpu_history, '--cpu', pct, 100);
+  drawSpark('kProc', 'tProc', r.cpu_process_history, '--proc', cpu1, 5);
   if ($('graphsCard').classList.contains('hidden')) return;
-  drawChart(s.rates.in_history, s.rates.out_history, 'chart', null, fmtKbps, '--in', '--out');
-  drawChart(s.rates.cpu_history, s.rates.cpu_process_history, 'cpuChart', 100, pct, '--pause', '--on');
+  $('gIn').textContent = fmtKbps(r.in_kbps); $('gOut').textContent = fmtKbps(r.out_kbps);
+  $('gCpu').textContent = pct(r.cpu_total); $('gProc').textContent = cpu1(r.cpu_process);
+  drawChart('chart', [{ name:'Inbound', data:r.in_history, col:'--in' }, { name:'Outbound', data:r.out_history, col:'--out' }], null, fmtKbps, axisKbps);
+  drawChart('cpuChart', [{ name:'System', data:r.cpu_history, col:'--cpu' }, { name:'rtmp-relay', data:r.cpu_process_history, col:'--proc' }], 100, cpu1, pct);
 }
+[['chart', 62, 8], ['cpuChart', 62, 8], ['kViewers', 0, 6], ['kIn', 0, 6], ['kOut', 0, 6], ['kCpu', 0, 6], ['kProc', 0, 6]].forEach(([id, L, R]) => {
+  const c = $(id), set = v => { hover[id] = v; if (last) drawAll(last); };
+  c.onpointermove = e => { const b = c.getBoundingClientRect(); set(Math.max(0, Math.min(SPAN - 1, Math.round((b.right - R - e.clientX) / (b.width - L - R) * (SPAN - 1))))); };
+  c.onpointerleave = c.onblur = () => set(null);
+  c.onkeydown = e => {
+    const d = { ArrowLeft:1, ArrowRight:-1 }[e.key]; if (!d) return;
+    e.preventDefault(); set(Math.max(0, Math.min((last ? last.rates.in_history.length : 1) - 1, hover[id] == null ? 0 : hover[id] + d)));
+  };
+});
+function setGraphs(on) { $('graphsCard').classList.toggle('hidden', !on); $('graphsBtn').classList.toggle('toggled', on); $('graphsBtn').setAttribute('aria-pressed', String(on)); store.set('graphs', on); if (on && last) drawAll(last); }
+$('graphsBtn').onclick = () => setGraphs($('graphsCard').classList.contains('hidden'));
+setGraphs(store.get('graphs', true));
 addEventListener('resize', () => last && drawAll(last));
 
 // ---------- settings drawer ----------
@@ -415,14 +581,19 @@ async function refresh() {
   last = s; const c = s.config;
   $('statePill').textContent = s.state.toUpperCase(); $('statePill').className = 'pill ' + s.state;
   document.querySelectorAll('button.state').forEach(b => b.classList.toggle('active', b.dataset.s === s.state));
-  $('tViewers').textContent = s.viewer_count; $('tPeak').textContent = 'peak ' + s.rates.peak_viewers;
-  $('tIn').textContent = fmtKbps(s.rates.in_kbps); $('tInTot').textContent = fmtBytes(s.rates.total_in_bytes) + ' total';
-  $('tOut').textContent = fmtKbps(s.rates.out_kbps); $('tOutTot').textContent = fmtBytes(s.rates.total_out_bytes) + ' total';
+  $('tPeak').textContent = 'peak ' + s.rates.peak_viewers;
+  $('tInTot').textContent = fmtBytes(s.rates.total_in_bytes) + ' total';
+  $('tOutTot').textContent = fmtBytes(s.rates.total_out_bytes) + ' total';
   const prog = s.streams.find(x => x.is_program), liveCount = s.streams.filter(x => x.live).length;
   $('tPub').textContent = prog ? prog.name : 'none';
-  $('tPubInfo').textContent = (prog ? (prog.live ? 'live' : 'offline') : 'nothing published') + ` · ${liveCount}/${s.streams.length} live`;
-  $('tCpu').textContent = pct(s.rates.cpu_total); $('tCores').textContent = `${s.rates.cores} cores · ${fmtBytes(s.rates.mem_used_bytes)} / ${fmtBytes(s.rates.mem_total_bytes)}`;
-  $('tProc').textContent = s.rates.cpu_process.toFixed(1) + '%'; $('tMem').textContent = fmtBytes(s.rates.mem_process_bytes) + ' RAM';
+  const pub = prog && prog.publisher;
+  $('tPubPill').textContent = prog && prog.live ? 'LIVE' : 'OFFLINE'; $('tPubPill').className = 'pill ' + (prog && prog.live ? 'on' : 'off');
+  $('tPubNote').textContent = pub ? [pub.width ? `${pub.width}×${pub.height}` : '', pub.fps ? `${Math.round(pub.fps)} fps` : '', `from ${pub.ip}`].filter(Boolean).join(' · ')
+                                  : prog ? 'Waiting for OBS to connect' : 'No stream on the main feed';
+  $('tPubInfo').textContent = `${liveCount} of ${s.streams.length} streams live`;
+  $('tCores').textContent = `${s.rates.cores} cores · ${fmtBytes(s.rates.mem_used_bytes)} / ${fmtBytes(s.rates.mem_total_bytes)}`;
+  $('tMemBar').style.width = (s.rates.mem_total_bytes ? 100 * s.rates.mem_used_bytes / s.rates.mem_total_bytes : 0) + '%';
+  $('tMem').textContent = fmtBytes(s.rates.mem_process_bytes) + ' RAM';
   drawAll(s);
   showOffline(s.offline_image);
   showLogo(s.logo);
@@ -447,11 +618,11 @@ async function refresh() {
   document.title = 'Stream Control · v' + s.version;
 
   const now = Date.now();
-  $('viewers').innerHTML = s.viewers.length ? s.viewers.map(v => `<tr><td>${v.id}</td><td class="mono">${esc(v.ip)}</td>
+  setRows('viewers', s.viewers.length ? s.viewers.map(v => `<tr><td>${v.id}</td><td class="mono">${esc(v.ip)}</td>
     <td>${esc(v.stream)}${v.follows_program ? ' <span class="muted">(main)</span>' : ''}</td>
     <td>${fmtDur((now - Date.parse(v.since)) / 1000)}</td><td>${fmtBytes(v.bytes)}</td><td class="ua" title="${esc(v.user_agent)}">${esc(v.user_agent)}</td>
     <td><button class="small" onclick="kick(${v.id},false)">Kick</button> <button class="small danger" onclick="kick(${v.id},true)">Block IP</button></td></tr>`).join('')
-    : '<tr><td colspan="7" class="muted">No one watching</td></tr>';
+    : '<tr><td colspan="7" class="muted">No one watching</td></tr>');
 
   if (!formsLoaded) {
     $('wlEnabled').checked = c.whitelist_enabled; $('wl').value = c.whitelist.join('\n'); $('bl').value = c.blacklist.join('\n');
@@ -464,10 +635,10 @@ async function refresh() {
 
 async function refreshLog() {
   let l; try { l = await api('api/log'); } catch (e) { return; }
-  $('log').innerHTML = l.length ? l.map(e => `<tr><td class="mono">${hostTime(e.time)}</td><td>${esc(e.event)}</td><td class="mono">${esc(e.ip)}</td>
+  setRows('log', l.length ? l.map(e => `<tr><td class="mono">${hostTime(e.time)}</td><td>${esc(e.event)}</td><td class="mono">${esc(e.ip)}</td>
     <td>${e.duration_secs != null ? fmtDur(e.duration_secs) : ''}</td><td>${e.bytes != null ? fmtBytes(e.bytes) : ''}</td><td class="ua">${esc(e.detail || e.user_agent || '')}</td>
     <td>${/^[0-9a-f.:]+$/i.test(e.ip) ? `<button class="small danger" onclick="block('${esc(e.ip)}')">Block</button>` : ''}</td></tr>`).join('')
-    : '<tr><td colspan="7" class="muted">Empty</td></tr>';
+    : '<tr><td colspan="7" class="muted">Empty</td></tr>');
 }
 
 // ---------- actions ----------
@@ -508,7 +679,7 @@ $('clearLog').onclick = async () => {
 // ---------- streams ----------
 const revealed = new Set();
 function renderStreams(s) {
-  $('streams').innerHTML = s.streams.length ? s.streams.map(x => {
+  setRows('streams', s.streams.length ? s.streams.map(x => {
     const p = x.publisher, n = esc(x.name), q = esc(JSON.stringify(x.name));
     const status = p
       ? `<span class="pill on">LIVE</span> <span class="muted">${esc(p.ip)}${p.width ? ` · ${p.width}×${p.height}` : ''}${p.fps ? ` · ${Math.round(p.fps)}fps` : ''}</span>` +
@@ -516,21 +687,21 @@ function renderStreams(s) {
       : '<span class="pill off">OFFLINE</span>';
     const key = revealed.has(x.name) ? esc(x.key) : '••••••••';
     return `<tr>
-      <td><b>${n}</b> ${x.is_program ? '<span class="pill paused">ON AIR</span>' : ''}</td>
+      <td><b>${n}</b> ${x.is_program ? '<span class="pill air">ON AIR</span>' : ''}</td>
       <td>${status}</td>
       <td>${x.live ? fmtKbps(x.in_kbps) : '—'}</td>
       <td>${x.viewers}</td>
-      <td><input type="checkbox" ${x.published ? 'checked' : ''} onchange="streamPublish(${q}, this.checked)"></td>
+      <td><input type="checkbox" aria-label="Publish ${n}" ${x.published ? 'checked' : ''} onchange="streamPublish(${q}, this.checked)"></td>
       <td class="mono">${key} <button class="small safe" onclick="toggleKey(${q})">${revealed.has(x.name) ? 'Hide' : 'Show'}</button>
           <button class="small safe" onclick="copyKey(${q})">Copy</button></td>
-      <td>
+      <td><div class="acts">
         <button class="small" ${x.is_program ? 'disabled' : ''} onclick="take(${q})">Take</button>
         <button class="small safe" onclick="preview(${q})">Preview</button>
         <button class="small" onclick="streamAction('kick', ${q}, 'Disconnect the publisher of ${n}?')" ${x.live ? '' : 'disabled'}>Kick</button>
         <button class="small" onclick="regen(${q})">New key</button>
         <button class="small danger" onclick="streamAction('delete', ${q}, 'Delete stream ${n}?')">Delete</button>
-      </td></tr>`;
-  }).join('') : '<tr><td colspan="7" class="muted">No streams — add one below</td></tr>';
+      </div></td></tr>`;
+  }).join('') : '<tr><td colspan="7" class="muted">No streams — add one below</td></tr>');
 }
 window.toggleKey = name => { revealed.has(name) ? revealed.delete(name) : revealed.add(name); last && renderStreams(last); };
 window.copyKey = async name => {
@@ -539,7 +710,7 @@ window.copyKey = async name => {
 };
 window.setPicker = async on => { await api('api/settings', { show_stream_picker: on }); toast(on ? 'Stream picker enabled' : 'Stream picker hidden'); refresh(); };
 window.take = async name => { await api('api/program', { name }); toast(name + ' is now on the main feed'); refresh(); };
-window.streamPublish = async (name, published) => { await api('api/streams/update', { name, published }); refresh(); };
+window.streamPublish = async (name, published) => { try { await api('api/streams/update', { name, published }); } finally { $('streams')._html = null; refresh(); } };
 window.regen = async name => {
   if (!confirm('Generate a new key for ' + name + '? Whoever is streaming with the old key is disconnected; put the new key in OBS.')) return;
   await api('api/streams/update', { name, regenerate_key: true }); revealed.add(name); toast('New key generated'); refresh();

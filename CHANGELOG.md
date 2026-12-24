@@ -3,6 +3,18 @@
 Versioning is `MAJOR.MINOR.PATCH`. While the project is in early development it stays at `0.0.x`,
 where `x` is the number of change sets since the project started.
 
+## 0.0.21 — 2026-12-24
+New look for the admin panel, the viewer page and the sign-in page. Only the pages changed; existing settings keep working.
+### Changed
+- **Tiles:** each number now has an icon and a trend line of the last 2 minutes. Point at a line to see earlier values.
+  "On air" shows whether OBS is connected, with resolution and frame rate.
+- **Graphs:** bandwidth and CPU have their own cards with current values, a time axis and a tooltip, also with the arrow
+  keys. They are shown unless you turned them off with the **Graphs** button.
+- Published, whitelist and other tick boxes are switches, and buttons use drawn icons instead of emoji.
+- Tables are only redrawn when something in them changed.
+- The design follows BoardUI (cards, colours) and EvilCharts (charts). It is built into the program: nothing is loaded
+  from other sites.
+
 ## 0.0.20 — 2026-12-22
 Bug, security and performance review, a simpler installer and new instructions. Existing settings keep working.
 ### Security

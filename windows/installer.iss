@@ -3,7 +3,7 @@
 ; Installs rtmp-relay.exe to Program Files, keeps settings in C:\ProgramData\RTMP Relay, and installs + starts the
 ; "RTMP Relay" Windows service (auto-start). Adds an uninstaller to Apps & features.
 ;
-; Build (done by GitHub Actions):  ISCC.exe /DAppVersion=0.0.20 windows\installer.iss
+; Build (done by GitHub Actions):  ISCC.exe /DAppVersion=0.0.21 windows\installer.iss
 ; Silent install:   rtmp-relay-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /ADMINPASSWORD=your-password
 ;                   (/ADMINPASSWORD is required for a first silent install; upgrades keep the existing settings)
 ; Silent uninstall: "C:\Program Files\RTMP Relay\unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES   (settings are kept)
