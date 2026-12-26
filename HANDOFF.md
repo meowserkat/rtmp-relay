@@ -47,17 +47,15 @@ it all. In the planned setup, OBS is on the same LAN and viewers come in through
 - All work is merged into `main` (pull requests 1, 3, 9, 14, 23 and 28). None are open.
 - 0.0.22 is published: [rtmp-relay-setup.exe](https://github.com/meowserkat/claude-projects/releases/download/rtmp-relay-latest/rtmp-relay-setup.exe).
   The Windows build passed its 23 unit tests, plus service, fresh install and upgrade-from-0.0.19 tests.
-- The server runs 0.0.22 (confirmed 2026-12-26).
+- The server runs 0.0.22 (confirmed 2026-12-26), with no separate firewall limit on port 1935.
 
 ## Next steps
 
-1. If port 1935 was limited in Windows Firewall as a stopgap before 0.0.22, remove that limit. Keep the program's own
-   allow rule.
-2. **Check the repository's visibility.** On December 22 the choice was to keep it private, but it is public now. If public
+1. **Check the repository's visibility.** On December 22 the choice was to keep it private, but it is public now. If public
    is right, remove "This repository is private, so sign in to GitHub first" from step 1 of README.md. If not, make it
    private under GitHub **Settings > General > Danger Zone**.
-3. Later: replace `chrono`, which is marked unmaintained (no known vulnerability).
-4. Later: if a fixed `rml_amf0` is released, remove `vendor/rml_amf0` and the `[patch.crates-io]` section in `Cargo.toml`.
+2. Later: replace `chrono`, which is marked unmaintained (no known vulnerability).
+3. Later: if a fixed `rml_amf0` is released, remove `vendor/rml_amf0` and the `[patch.crates-io]` section in `Cargo.toml`.
 
 ## Making a change
 
