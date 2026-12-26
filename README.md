@@ -6,7 +6,7 @@ You control everything from a web page.
 ## Install
 
 1. **[Download rtmp-relay-setup.exe](https://github.com/meowserkat/claude-projects/releases/download/rtmp-relay-latest/rtmp-relay-setup.exe)**
-   (always the newest version). This repository is private, so sign in to GitHub first; without access the link shows "404".
+   (always the newest version).
 2. Run it. If Windows says *"Windows protected your PC"*, click **More info**, then **Run anyway**. (The installer isn't
    code-signed, which costs money.)
 3. Choose a password for the admin panel and write it down. Click **Install**, then **Finish**.

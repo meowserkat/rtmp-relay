@@ -48,14 +48,12 @@ it all. In the planned setup, OBS is on the same LAN and viewers come in through
 - 0.0.22 is published: [rtmp-relay-setup.exe](https://github.com/meowserkat/claude-projects/releases/download/rtmp-relay-latest/rtmp-relay-setup.exe).
   The Windows build passed its 23 unit tests, plus service, fresh install and upgrade-from-0.0.19 tests.
 - The server runs 0.0.22 (confirmed 2026-12-26), with no separate firewall limit on port 1935.
+- The repository is public on purpose (decided 2026-12-26), so downloads need no GitHub sign-in.
 
 ## Next steps
 
-1. **Check the repository's visibility.** On December 22 the choice was to keep it private, but it is public now. If public
-   is right, remove "This repository is private, so sign in to GitHub first" from step 1 of README.md. If not, make it
-   private under GitHub **Settings > General > Danger Zone**.
-2. Later: replace `chrono`, which is marked unmaintained (no known vulnerability).
-3. Later: if a fixed `rml_amf0` is released, remove `vendor/rml_amf0` and the `[patch.crates-io]` section in `Cargo.toml`.
+1. Later: replace `chrono`, which is marked unmaintained (no known vulnerability).
+2. Later: if a fixed `rml_amf0` is released, remove `vendor/rml_amf0` and the `[patch.crates-io]` section in `Cargo.toml`.
 
 ## Making a change
 
