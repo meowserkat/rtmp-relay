@@ -1,5 +1,7 @@
 # RTMP Relay: handoff
 
+> Moved to `meowserkat/rtmp-relay`. The project is now the repository root; any `rtmp-relay/` paths and `claude-projects` references below are from before the move.
+
 As of 2026-12-26, version **0.0.22**. Setup and use: [README.md](README.md). Technical guide: [ADVANCED.md](ADVANCED.md).
 Full history: [CHANGELOG.md](CHANGELOG.md).
 

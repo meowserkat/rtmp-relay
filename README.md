@@ -5,7 +5,7 @@ You control everything from a web page.
 
 ## Install
 
-1. **[Download rtmp-relay-setup.exe](https://github.com/meowserkat/claude-projects/releases/download/rtmp-relay-latest/rtmp-relay-setup.exe)**
+1. **[Download rtmp-relay-setup.exe](https://github.com/meowserkat/rtmp-relay/releases/download/rtmp-relay-latest/rtmp-relay-setup.exe)**
    (always the newest version).
 2. Run it. If Windows says *"Windows protected your PC"*, click **More info**, then **Run anyway**. (The installer isn't
    code-signed, which costs money.)
@@ -49,7 +49,7 @@ To keep strangers out, set a **viewer password** in the admin panel under **Sett
 
 ## Update
 
-Download the installer again from the [same link](https://github.com/meowserkat/claude-projects/releases/download/rtmp-relay-latest/rtmp-relay-setup.exe)
+Download the installer again from the [same link](https://github.com/meowserkat/rtmp-relay/releases/download/rtmp-relay-latest/rtmp-relay-setup.exe)
 and run it. Your password, stream keys and settings are kept. Viewers and OBS are disconnected for a few seconds.
 
 The version you have is at the bottom of the admin panel's **⚙ Settings** menu. What changed: [CHANGELOG.md](CHANGELOG.md).

@@ -134,7 +134,7 @@ contain the password). To remove the program and keep the settings:
 
 ## Portable version
 
-Every [release](https://github.com/meowserkat/claude-projects/releases/tag/rtmp-relay-latest) also has
+Every [release](https://github.com/meowserkat/rtmp-relay/releases/tag/rtmp-relay-latest) also has
 `rtmp-relay-portable.zip`. Unzip it and run `rtmp-relay.exe`. The first start prints a generated admin password in the
 window; write it down.
 

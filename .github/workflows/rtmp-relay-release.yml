@@ -1,0 +1,313 @@
+# Builds and tests rtmp-relay on Windows and publishes it as a GitHub Release.
+#
+# Runs when rtmp-relay changes on main. A release is only created when the version in
+# Cargo.toml has no release yet, so bumping the version is what publishes a new build.
+#   rtmp-relay-v<version>   one release per version
+#   rtmp-relay-latest       always the newest version, so the README's download link never changes
+# Can also be started by hand: Actions tab -> "rtmp-relay release" -> Run workflow.
+# On pull requests it builds and tests everything; nothing is published.
+
+name: rtmp-relay release
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# Only the publish job may change anything in the repository.
+permissions:
+  contents: read
+
+concurrency:
+  group: rtmp-relay-release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    runs-on: windows-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      tag: ${{ steps.v.outputs.tag }}
+      exists: ${{ steps.check.outputs.exists }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Read version
+        id: v
+        run: |
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          "version=$ver" >> $env:GITHUB_OUTPUT
+          "tag=rtmp-relay-v$ver" >> $env:GITHUB_OUTPUT
+          Write-Host "rtmp-relay version $ver"
+
+      - name: Check for an existing release
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ("${{ github.event_name }}" -eq "pull_request") { "exists=false" >> $env:GITHUB_OUTPUT; exit 0 }
+          gh release view "${{ steps.v.outputs.tag }}" --repo "${{ github.repository }}" *> $null
+          if ($LASTEXITCODE -eq 0) {
+            "exists=true" >> $env:GITHUB_OUTPUT
+            Write-Host "Release ${{ steps.v.outputs.tag }} already exists; nothing to do. Bump the version to publish a new build."
+          } else {
+            "exists=false" >> $env:GITHUB_OUTPUT
+          }
+          exit 0
+
+      - name: Cache Rust build
+        if: steps.check.outputs.exists == 'false'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target/release/deps
+            target/release/build
+            target/release/.fingerprint
+          key: rtmp-relay-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+
+      - name: Build
+        if: steps.check.outputs.exists == 'false'
+        run: cargo build --release --locked
+
+      - name: Unit tests
+        if: steps.check.outputs.exists == 'false'
+        run: cargo test --release --locked
+
+      - name: Test as a Windows service
+        if: steps.check.outputs.exists == 'false'
+        run: |
+          # Install the real service in a scratch folder, check it serves HTTPS, then remove it.
+          $d = Join-Path $env:RUNNER_TEMP "rtmp-relay-service-test"
+          New-Item -ItemType Directory -Force $d | Out-Null
+          Copy-Item target/release/rtmp-relay.exe $d
+          $exe = Join-Path $d "rtmp-relay.exe"
+          $log = Join-Path $d "rtmp-relay.log"
+          try {
+            & $exe install | Select-String -NotMatch "password" | Write-Host
+            if ($LASTEXITCODE -ne 0) { throw "install failed" }
+            & $exe status
+            $ok = $false
+            for ($i = 0; $i -lt 30 -and -not $ok; $i++) {
+              Start-Sleep 1
+              $code = curl.exe -sk -o NUL -w "%{http_code}" https://127.0.0.1:8091/login
+              $ok = ($code -eq "200")
+            }
+            if (-not $ok) { throw "admin sign-in page did not answer (last HTTP $code)" }
+            $code = curl.exe -sk -o NUL -w "%{http_code}" https://127.0.0.1:8090/
+            if ($code -ne "200") { throw "viewer page returned HTTP $code" }
+            $svc = Get-Service RtmpRelay
+            if ($svc.Status -ne "Running") { throw "service status is $($svc.Status)" }
+            $start = (Get-CimInstance Win32_Service -Filter "Name='RtmpRelay'")
+            Write-Host "Service: $($svc.Status), start mode $($start.StartMode), account $($start.StartName)"
+            & $exe stop
+            if ((Get-Service RtmpRelay).Status -ne "Stopped") { throw "service did not stop" }
+            & $exe uninstall
+            if ($LASTEXITCODE -ne 0) { throw "uninstall failed" }
+            if (Get-Service RtmpRelay -ErrorAction SilentlyContinue) { throw "service still installed" }
+            Write-Host "Windows service test passed."
+          } finally {
+            if (Test-Path $log) { Write-Host "---- rtmp-relay.log ----"; Get-Content $log }
+          }
+
+      - name: Build installer
+        if: steps.check.outputs.exists == 'false'
+        run: |
+          $iscc = Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress | Out-Null
+          }
+          & $iscc /Qp "/DAppVersion=${{ steps.v.outputs.version }}" windows/installer.iss
+          if ($LASTEXITCODE -ne 0) { throw "installer build failed" }
+          Get-Item target/installer/rtmp-relay-setup.exe | Format-List Name, Length
+
+      - name: Test installer
+        if: steps.check.outputs.exists == 'false'
+        run: |
+          # Silent install, check the service and the chosen admin password, then silent uninstall.
+          $setupLog = Join-Path $env:RUNNER_TEMP "setup.log"
+          $data = Join-Path $env:ProgramData "RTMP Relay"
+          $app = Join-Path $env:ProgramFiles "RTMP Relay"
+          try {
+            $p = Start-Process target/installer/rtmp-relay-setup.exe -PassThru -ArgumentList `
+              "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/ADMINPASSWORD=Ci-Test-Pass-123", "/LOG=`"$setupLog`""
+            if (-not $p.WaitForExit(180000)) {
+              Get-Process | Where-Object { $_.Name -match "rtmp-relay|icacls|netsh|^cmd$" } | Format-Table Id, Name, StartTime | Out-String | Write-Host
+              Get-Process rtmp-relay-setup* -ErrorAction SilentlyContinue | Stop-Process -Force
+              throw "setup did not finish within 3 minutes"
+            }
+            if ($p.ExitCode -ne 0) { throw "setup exit code $($p.ExitCode)" }
+            $svc = Get-CimInstance Win32_Service -Filter "Name='RtmpRelay'"
+            if (-not $svc) { throw "service not installed" }
+            Write-Host "Service: $($svc.State), start mode $($svc.StartMode), account $($svc.StartName), path $($svc.PathName)"
+            if ($svc.State -ne "Running" -or $svc.StartMode -ne "Auto") { throw "service not running / not automatic" }
+            $cfg = Get-Content (Join-Path $data "config.toml") -Raw
+            if ($cfg -match "(?m)^admin_password\s*=") { throw "plain-text admin password left in config.toml" }
+            if ($cfg -notmatch "admin_password_hash") { throw "no password hash in config.toml" }
+            $acl = (icacls $data) -join "`n"
+            Write-Host $acl
+            if ($acl -match "BUILTIN\\Users") { throw "settings folder is readable by all users" }
+            $body = '{"user":"admin","password":"Ci-Test-Pass-123"}'
+            $ok = $false
+            for ($i = 0; $i -lt 30 -and -not $ok; $i++) {
+              Start-Sleep 1
+              try {
+                $r = Invoke-WebRequest https://127.0.0.1:8091/api/login -Method Post -Body $body `
+                  -ContentType "application/json" -SkipCertificateCheck -UseBasicParsing
+                $ok = ($r.StatusCode -eq 200)
+              } catch { $last = $_.Exception.Message }
+            }
+            if (-not $ok) { throw "admin sign-in with the installer's password failed: $last" }
+            Write-Host "Signed in to the admin panel with the password chosen at install."
+
+            # Uninstall (the uninstaller relaunches itself from TEMP, so wait for its effects).
+            Start-Process (Join-Path $app "unins000.exe") -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES" -Wait
+            for ($i = 0; $i -lt 60 -and ((Get-Service RtmpRelay -ErrorAction SilentlyContinue) -or (Test-Path (Join-Path $app "rtmp-relay.exe"))); $i++) { Start-Sleep 1 }
+            if (Get-Service RtmpRelay -ErrorAction SilentlyContinue) { throw "service still installed after uninstall" }
+            if (Test-Path (Join-Path $app "rtmp-relay.exe")) { throw "program still present after uninstall" }
+            Write-Host "Installer test passed."
+          } finally {
+            if (Test-Path $setupLog) { Write-Host "---- setup log (tail) ----"; Get-Content $setupLog -Tail 40 }
+            $installLog = Join-Path $data "install.log"
+            if (Test-Path $installLog) { Write-Host "---- install.log ----"; Get-Content $installLog }
+            $svcLog = Join-Path $data "rtmp-relay.log"
+            if (Test-Path $svcLog) { Write-Host "---- rtmp-relay.log ----"; Get-Content $svcLog -Tail 25 }
+          }
+
+      - name: Test upgrading from an older version
+        if: steps.check.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Install 0.0.19 (the first version with an installer), change settings, then run the new installer over it.
+          $data = Join-Path $env:ProgramData "RTMP Relay"
+          $app = Join-Path $env:ProgramFiles "RTMP Relay"
+          if (Test-Path $data) { Remove-Item $data -Recurse -Force }
+          $old = Join-Path $env:RUNNER_TEMP "old"
+          gh release download rtmp-relay-v0.0.19 --repo "meowserkat/claude-projects" --pattern rtmp-relay-setup.exe --dir $old --clobber
+          if ($LASTEXITCODE -ne 0) { throw "could not download 0.0.19" }
+          function Install($exe, $extra) {
+            $p = Start-Process $exe -PassThru -ArgumentList (@("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART") + $extra)
+            if (-not $p.WaitForExit(180000)) { throw "$exe did not finish within 3 minutes" }
+            if ($p.ExitCode -ne 0) { throw "$exe exit code $($p.ExitCode)" }
+          }
+          function SignIn {
+            $body = '{"user":"admin","password":"Ci-Test-Pass-123"}'
+            for ($i = 0; $i -lt 30; $i++) {
+              Start-Sleep 1
+              try {
+                Invoke-RestMethod https://127.0.0.1:8091/api/login -Method Post -Body $body -ContentType "application/json" `
+                  -SkipCertificateCheck -SessionVariable s | Out-Null
+                return $s
+              } catch { $last = $_.Exception.Message }
+            }
+            throw "sign-in failed: $last"
+          }
+          function Stats($s) { Invoke-RestMethod https://127.0.0.1:8091/api/stats -SkipCertificateCheck -WebSession $s }
+          # GitHub makes every error stop the step; one in the "finally" part would hide the real one.
+          try {
+            Install (Join-Path $old "rtmp-relay-setup.exe") @("/ADMINPASSWORD=Ci-Test-Pass-123")
+            $s = SignIn
+            Invoke-RestMethod https://127.0.0.1:8091/api/streams/add -Method Post -Body '{"name":"cam9"}' `
+              -ContentType "application/json" -SkipCertificateCheck -WebSession $s | Out-Null
+            Invoke-RestMethod https://127.0.0.1:8091/api/settings -Method Post -Body '{"footer_text":"kept"}' `
+              -ContentType "application/json" -SkipCertificateCheck -WebSession $s | Out-Null
+            $before = Stats $s
+            if ($before.version -ne "0.0.19") { throw "expected 0.0.19, got $($before.version)" }
+
+            Install "target/installer/rtmp-relay-setup.exe" @()
+            $after = Stats (SignIn)
+            if ($after.version -ne "${{ steps.v.outputs.version }}") { throw "still running $($after.version)" }
+            $b = ($before.streams | Select-Object name, key, published | ConvertTo-Json -Compress)
+            $a = ($after.streams | Select-Object name, key, published | ConvertTo-Json -Compress)
+            if ($a -ne $b) { throw "streams or keys changed in the upgrade" }
+            if ($after.config.footer_text -ne "kept") { throw "settings lost in the upgrade" }
+            if ((Get-Service RtmpRelay).Status -ne "Running") { throw "service not running after the upgrade" }
+            $acl = (icacls (Join-Path $data "config.toml")) -join "`n"
+            Write-Host $acl
+            if ($acl -match "BUILTIN\\Users" -or $acl -notmatch "LOCAL SERVICE") { throw "wrong permissions on config.toml" }
+            Write-Host "Upgraded 0.0.19 -> $($after.version): password, streams, keys and settings kept."
+          } catch {
+            Write-Host "FAILED: $_"
+            throw
+          } finally {
+            foreach ($n in "install.log", "rtmp-relay.log") {
+              $l = Join-Path $data $n
+              if (Test-Path $l) { Write-Host "---- $n ----"; Get-Content $l -Tail 25 -ErrorAction Continue }
+            }
+            if (Test-Path (Join-Path $app "unins000.exe")) {
+              Start-Process (Join-Path $app "unins000.exe") -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES" -Wait
+            }
+          }
+
+      - name: Package
+        if: steps.check.outputs.exists == 'false'
+        run: |
+          $dir = "pkg/rtmp-relay"
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          Copy-Item target/release/rtmp-relay.exe, config.example.toml, README.md, ADVANCED.md, CHANGELOG.md, windows/install-service.bat, windows/uninstall-service.bat $dir
+          New-Item -ItemType Directory -Force out | Out-Null
+          Compress-Archive -Path $dir -DestinationPath out/rtmp-relay-portable.zip -Force
+          Copy-Item target/installer/rtmp-relay-setup.exe out
+          Get-ChildItem out/* -Include *.exe, *.zip | ForEach-Object {
+            "$((Get-FileHash $_ -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
+          } | Out-File out/SHA256SUMS.txt -Encoding ascii
+          Get-Content out/SHA256SUMS.txt
+          # Release notes: how to install, then this version's section of the changelog.
+          $ver = "${{ steps.v.outputs.version }}"
+          $m = [regex]::Match((Get-Content CHANGELOG.md -Raw), "(?ms)^## $([regex]::Escape($ver)) .*?(?=^## |\z)")
+          if (-not $m.Success) { throw "CHANGELOG.md has no section for $ver" }
+          @"
+          **Install or update:** download **rtmp-relay-setup.exe** below and run it. Updating keeps all your settings.
+
+          (No installation wanted? Unzip **rtmp-relay-portable.zip** and run rtmp-relay.exe.)
+
+          $($m.Value)
+          "@ | Out-File out/notes.md -Encoding utf8
+
+      - name: Keep the files
+        if: steps.check.outputs.exists == 'false'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rtmp-relay
+          path: out
+          retention-days: 14
+
+  publish:
+    needs: build
+    if: needs.build.outputs.exists == 'false' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.build.outputs.tag }}
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: rtmp-relay
+          path: out
+
+      - name: Publish this version
+        run: |
+          if gh release view "$TAG" > /dev/null 2>&1; then echo "$TAG is already published"; exit 0; fi
+          gh release create "$TAG" out/rtmp-relay-setup.exe out/rtmp-relay-portable.zip out/SHA256SUMS.txt \
+            --target "$GITHUB_SHA" --title "rtmp-relay $VERSION" --notes-file out/notes.md
+
+      - name: Point the permanent download link at it
+        run: |
+          # Replaced as a whole, so its files, notes and source always belong to the same version.
+          if gh release view rtmp-relay-latest > /dev/null 2>&1; then
+            gh release delete rtmp-relay-latest --cleanup-tag --yes
+          fi
+          gh release create rtmp-relay-latest out/rtmp-relay-setup.exe out/rtmp-relay-portable.zip out/SHA256SUMS.txt \
+            --target "$GITHUB_SHA" --title "rtmp-relay: newest version ($VERSION)" --notes-file out/notes.md --latest=false
