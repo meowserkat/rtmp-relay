@@ -47,7 +47,7 @@ it all. In the planned setup, OBS is on the same LAN and viewers come in through
 ## Current status
 
 - All work is merged into `main` (pull requests 1, 3, 9, 14, 23 and 28). None are open.
-- 0.0.22 is published: [rtmp-relay-setup.exe](https://github.com/meowserkat/claude-projects/releases/download/rtmp-relay-latest/rtmp-relay-setup.exe).
+- 0.0.22 is published: [rtmp-relay-setup.exe](https://github.com/meowserkat/rtmp-relay/releases/download/rtmp-relay-latest/rtmp-relay-setup.exe).
   The Windows build passed its 23 unit tests, plus service, fresh install and upgrade-from-0.0.19 tests.
 - The server runs 0.0.22 (confirmed 2026-12-26), with no separate firewall limit on port 1935.
 - The repository is public on purpose (decided 2026-12-26), so downloads need no GitHub sign-in.
