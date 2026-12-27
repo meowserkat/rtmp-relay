@@ -191,7 +191,7 @@ jobs:
           $app = Join-Path $env:ProgramFiles "RTMP Relay"
           if (Test-Path $data) { Remove-Item $data -Recurse -Force }
           $old = Join-Path $env:RUNNER_TEMP "old"
-          gh release download rtmp-relay-v0.0.19 --repo "meowserkat/claude-projects" --pattern rtmp-relay-setup.exe --dir $old --clobber
+          gh release download rtmp-relay-v0.0.19 --repo "${{ github.repository }}" --pattern rtmp-relay-setup.exe --dir $old --clobber
           if ($LASTEXITCODE -ne 0) { throw "could not download 0.0.19" }
           function Install($exe, $extra) {
             $p = Start-Process $exe -PassThru -ArgumentList (@("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART") + $extra)
