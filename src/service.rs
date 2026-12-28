@@ -226,7 +226,7 @@ mod imp {
         })?;
         service.set_failure_actions_on_non_crash_failures(true)?;
 
-        grant_folder_access(&dir);
+        secure_folder(&dir, &file);
         add_firewall_rule(&exe);
 
         service.start(&[] as &[&OsStr]).map_err(explain)?;
@@ -316,17 +316,69 @@ mod imp {
         }
     }
 
-    /// Let the service account write its config, certificate, log and images in the data folder.
-    fn grant_folder_access(dir: &Path) {
-        let ok = Command::new("icacls")
-            .arg(dir)
-            .args(["/grant", &format!("{SERVICE_ACCOUNT_SID}:(OI)(CI)M"), "/Q"])
+    /// What rtmp-relay itself puts in its folder. Images are offline-image.* and logo.*.
+    const OWN_FILES: &[&str] = &[
+        "rtmp-relay.exe", "config.toml", "config.example.toml", "readme.md", "advanced.md", "changelog.md",
+        "install-service.bat", "uninstall-service.bat", "tls", "viewers.log", "viewers.log.1", "rtmp-relay.log",
+        "rtmp-relay.log.1", "install.log",
+    ];
+
+    fn is_own_file(name: &str, config: &str) -> bool {
+        let name = name.to_ascii_lowercase();
+        let name = name.strip_suffix(".tmp").unwrap_or(&name);
+        OWN_FILES.contains(&name)
+            || name.eq_ignore_ascii_case(config)
+            || name.starts_with("offline-image.")
+            || name.starts_with("logo.")
+    }
+
+    fn icacls(path: &Path, args: &[&str]) -> bool {
+        Command::new("icacls")
+            .arg(path)
+            .args(args)
+            .arg("/Q")
             .stdout(Stdio::null())
             .status()
             .map(|s| s.success())
-            .unwrap_or(false);
+            .unwrap_or(false)
+    }
+
+    /// Let the service account write in the data folder, and keep other users out: it holds the stream keys, and
+    /// for the portable version the program too. A folder that also holds other things (Downloads, say) is left
+    /// open, because locking it would take those away from their owner.
+    fn secure_folder(dir: &Path, config: &Path) {
+        let config = config.to_string_lossy();
+        let only_ours = std::fs::read_dir(dir).is_ok_and(|mut entries| {
+            entries.all(|e| e.is_ok_and(|e| is_own_file(&e.file_name().to_string_lossy(), &config)))
+        });
+        let service = format!("{SERVICE_ACCOUNT_SID}:(OI)(CI)M");
+        let ok = if only_ours {
+            // Administrators and SYSTEM by SID, so it works on every language of Windows.
+            icacls(dir, &["/setowner", "*S-1-5-32-544", "/T", "/L", "/C"])
+                && icacls(dir, &["/reset"])
+                && icacls(dir, &["/inheritance:r", "/grant:r", "*S-1-5-32-544:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F", &service])
+                // What is inside then inherits from the folder.
+                && icacls(&dir.join("*"), &["/reset", "/T", "/L", "/C"])
+        } else {
+            println!("Warning: {} holds other files too, so other users of this computer may be able to read your", dir.display());
+            println!("  stream keys. Move rtmp-relay into a folder of its own and run install again.");
+            icacls(dir, &["/grant", &service])
+        };
         if !ok {
-            println!("Warning: could not give the service account write access to {}.", dir.display());
+            println!("Warning: could not set the permissions of {}.", dir.display());
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn only_a_folder_of_our_own_files_is_locked() {
+            for name in ["RTMP-Relay.exe", "README.md", "config.toml.tmp", "offline-image.png", "tls", "my.toml"] {
+                assert!(super::is_own_file(name, "my.toml"), "{name}");
+            }
+            for name in ["photo.jpg", "Documents", "setup.exe", "rtmp-relay-portable.zip"] {
+                assert!(!super::is_own_file(name, "config.toml"), "{name}");
+            }
         }
     }
 

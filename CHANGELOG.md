@@ -3,6 +3,15 @@
 Versioning is `MAJOR.MINOR.PATCH`. While the project is in early development it stays at `0.0.x`,
 where `x` is the number of change sets since the project started.
 
+## 0.0.25 — 2026-12-27
+Existing settings keep working.
+### Security
+- **Portable version as a service:** installing now lets only administrators and the service open its folder, so other
+  users of the computer can't read the stream keys or replace the program. A folder that also holds other files is left
+  as it was, with a warning. To apply this to an existing install, run `install-service.bat` again after uninstalling.
+### Tests
+- Who may publish with a stream key, and whose PROXY protocol header is believed.
+
 ## 0.0.24 — 2026-12-27
 Existing settings keep working.
 ### Security

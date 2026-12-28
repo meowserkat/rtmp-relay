@@ -94,6 +94,9 @@ jobs:
             & $exe install | Select-String -NotMatch "password" | Write-Host
             if ($LASTEXITCODE -ne 0) { throw "install failed" }
             & $exe status
+            $acl = (icacls $d) -join "`n"
+            Write-Host $acl
+            if ($acl -match "BUILTIN\\Users|Authenticated Users") { throw "portable folder is open to all users" }
             $ok = $false
             for ($i = 0; $i -lt 30 -and -not $ok; $i++) {
               Start-Sleep 1
