@@ -3,6 +3,17 @@
 Versioning is `MAJOR.MINOR.PATCH`. While the project is in early development it stays at `0.0.x`,
 where `x` is the number of change sets since the project started.
 
+## 0.0.24 — 2026-12-27
+Existing settings keep working.
+### Security
+- The limit on connections per address now counts a connection as soon as it opens, so silent ones can't fill every
+  place.
+### Fixed
+- A browser that vanished from the network could keep its HTTPS connection open for good.
+- A blacklist or whitelist entry in `config.toml` that can't be read is now reported in the log, not silently ignored.
+### Docs
+- Restart the service after renewing your own certificate.
+
 ## 0.0.23 — 2026-12-27
 Existing settings keep working.
 ### Security

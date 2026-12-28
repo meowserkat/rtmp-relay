@@ -90,6 +90,10 @@ tls_key  = "C:/certs/privkey.pem"
 
 The service runs as **Local Service**, which must be allowed to read both files.
 
+The files are read only at startup. Certificates are renewed every few weeks, so have your renewal tool restart the
+service afterwards, or browsers will start refusing the expired one. In win-acme, add a script installation step that
+runs a `.ps1` file containing `Restart-Service RtmpRelay`. OBS and viewers disconnect for a few seconds.
+
 ## Admin panel from other devices
 
 On your own network, open `https://SERVER-IP:8091/`. New installs allow this. If yours doesn't, set **Admin panel ip:port**

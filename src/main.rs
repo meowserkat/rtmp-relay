@@ -220,10 +220,15 @@ async fn serve_conn(
     per_ip: IpSlots,
 ) -> anyhow::Result<()> {
     let _ = tcp.set_nodelay(true);
+    let full = || anyhow::anyhow!("more than {MAX_CONNECTIONS_PER_IP} connections from this address");
+    // Counted before waiting for any bytes, so silent connections can't pile up.
+    let _slot = per_ip.acquire(peer.ip()).ok_or_else(full)?;
     let use_pp = st.cfg.read().proxy_protocol;
     let client = proxy::resolve_peer(use_pp, &mut tcp, peer).await?;
-    let Some(_slot) = per_ip.acquire(client.ip()) else {
-        anyhow::bail!("more than {MAX_CONNECTIONS_PER_IP} connections from this address");
+    // A local tunnel (never limited itself) may have named the real client: count that one too.
+    let _client_slot = match client.ip() != peer.ip() {
+        true => Some(per_ip.acquire(client.ip()).ok_or_else(full)?),
+        false => None,
     };
     let tcp = StallGuard::new(tcp, STALL_TIMEOUT);
 
@@ -239,7 +244,12 @@ async fn serve_conn(
         .http1()
         .timer(TokioTimer::new())
         .header_read_timeout(Duration::from_secs(20));
-    builder.http2().timer(TokioTimer::new()).max_concurrent_streams(64u32);
+    // The ping frees the places of browsers that vanished while nothing was being sent to them.
+    builder
+        .http2()
+        .timer(TokioTimer::new())
+        .keep_alive_interval(Duration::from_secs(30))
+        .max_concurrent_streams(64u32);
 
     match tls {
         Some(acc) => {

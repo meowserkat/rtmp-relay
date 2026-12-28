@@ -84,6 +84,13 @@ impl Drop for Publishing {
 }
 
 async fn handle(state: Arc<AppState>, mut sock: TcpStream, addr: SocketAddr, per_ip: IpSlots) -> anyhow::Result<()> {
+    // Counted before waiting for any bytes, so silent connections can't fill every place.
+    let too_many = |ip| state.log_denied(ip, None, format!("rtmp: more than {MAX_RTMP_PER_IP} connections from this address"));
+    let peer = addr.ip().to_canonical();
+    let Some(_peer_slot) = per_ip.acquire(peer) else {
+        too_many(peer);
+        return Ok(());
+    };
     let use_pp = state.cfg.read().proxy_protocol;
     let addr = crate::proxy::resolve_peer(use_pp, &mut sock, addr).await?;
     let ip = addr.ip().to_canonical();
@@ -98,9 +105,15 @@ async fn handle(state: Arc<AppState>, mut sock: TcpStream, addr: SocketAddr, per
     if state.status() == BroadcastState::Off {
         return Ok(());
     }
-    let Some(_slot) = per_ip.acquire(ip) else {
-        state.log_denied(ip, None, format!("rtmp: more than {MAX_RTMP_PER_IP} connections from this address"));
-        return Ok(());
+    // A local tunnel (never limited itself) may have named the real client: count that one too.
+    let _client_slot = if ip == peer {
+        None
+    } else {
+        let Some(slot) = per_ip.acquire(ip) else {
+            too_many(ip);
+            return Ok(());
+        };
+        Some(slot)
     };
     sock.set_nodelay(true)?;
 
