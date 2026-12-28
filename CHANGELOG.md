@@ -3,6 +3,15 @@
 Versioning is `MAJOR.MINOR.PATCH`. While the project is in early development it stays at `0.0.x`,
 where `x` is the number of change sets since the project started.
 
+## 0.0.23 — 2026-12-27
+Existing settings keep working.
+### Security
+- One internet address can have at most 50 streams open at once, so a single person can't take every viewer place.
+  Local addresses are not limited, so tunnels and proxies are unaffected.
+### Fixed
+- **Block IP** and the blacklist now refuse this computer's own address. Behind a tunnel without PROXY protocol, every
+  viewer has that address, so blocking one blocked them all.
+
 ## 0.0.22 — 2026-12-24
 Security review follow-up. Existing settings keep working.
 ### Security

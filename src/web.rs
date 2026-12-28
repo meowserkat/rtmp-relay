@@ -31,7 +31,7 @@ use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc, Notify, Semaphore};
 use tokio_stream::Stream;
 
-use crate::state::*;
+use crate::{limits::ip_key, state::*};
 
 type St = State<Arc<AppState>>;
 
@@ -337,8 +337,15 @@ async fn live_flv(
             None => return (StatusCode::NOT_FOUND, "No published streams").into_response(),
         },
     };
-    if st.viewers.lock().len() >= MAX_VIEWERS {
-        return (StatusCode::SERVICE_UNAVAILABLE, "Too many viewers").into_response();
+    {
+        let viewers = st.viewers.lock();
+        if viewers.len() >= MAX_VIEWERS {
+            return (StatusCode::SERVICE_UNAVAILABLE, "Too many viewers").into_response();
+        }
+        // Local addresses are not limited: a tunnel or proxy brings every viewer in from one.
+        if !crate::proxy::is_local(ip) && viewers.values().filter(|v| ip_key(v.ip) == ip_key(ip)).count() >= MAX_VIEWERS_PER_IP {
+            return (StatusCode::TOO_MANY_REQUESTS, "Too many streams open from your address").into_response();
+        }
     }
     let follows = requested.is_none();
     let (id, ctr, kick) = st.add_viewer(ip, user_agent(&h), first.clone(), follows);
@@ -347,6 +354,8 @@ async fn live_flv(
 
 /// Most viewers at the same time (one HTTP/2 connection can carry several).
 const MAX_VIEWERS: usize = 4096;
+/// ... and from one internet address (or IPv6 /64 network), so one person can't take every place.
+const MAX_VIEWERS_PER_IP: usize = 50;
 
 struct Output {
     st: Arc<AppState>,
@@ -987,6 +996,9 @@ struct AclReq {
     blacklist: Vec<String>,
 }
 
+const BLOCKS_THIS_COMPUTER: &str = "Not blocked: that is this computer's own address. If viewers come through a tunnel, \
+turn on Accept PROXY protocol (Settings menu) to see and block their real addresses.";
+
 fn clean_list(v: Vec<String>) -> Result<Vec<String>, String> {
     let mut out = vec![];
     for e in v.into_iter().map(|e| e.trim().to_string()).filter(|e| !e.is_empty()) {
@@ -1005,6 +1017,9 @@ async fn set_acl(State(st): St, Json(r): Json<AclReq>) -> Response {
         (Ok(w), Ok(b)) => (w, b),
         (Err(e), _) | (_, Err(e)) => return bad(e),
     };
+    if bl.iter().any(|e| covers_this_computer(e)) {
+        return bad(BLOCKS_THIS_COMPUTER);
+    }
     {
         let mut c = st.cfg.write();
         c.whitelist_enabled = r.whitelist_enabled;
@@ -1025,6 +1040,10 @@ async fn acl_edit(State(st): St, Path(action): Path<String>, Json(r): Json<AclEd
     let entry = r.entry.trim().to_string();
     if !valid_acl_entry(&entry) {
         return bad(format!("not an IP or CIDR: {entry}"));
+    }
+    // Removing stays possible, to undo an entry made by an earlier version or by hand.
+    if action == "add" && r.list == "blacklist" && covers_this_computer(&entry) {
+        return bad(BLOCKS_THIS_COMPUTER);
     }
     {
         let mut c = st.cfg.write();
@@ -1058,6 +1077,7 @@ async fn kick_viewer(State(st): St, Json(r): Json<KickReq>) -> Response {
     let ip = {
         let v = st.viewers.lock();
         match v.get(&r.id) {
+            Some(v) if r.block && covers_this_computer(&v.ip.to_string()) => return bad(BLOCKS_THIS_COMPUTER),
             Some(v) => {
                 v.kick.notify_one();
                 v.ip
@@ -1329,6 +1349,44 @@ mod tests {
         }
         let c = st.cfg.read();
         assert_eq!((c.admin_bind.as_str(), c.viewer_bind.as_str()), ("0.0.0.0:8091", "0.0.0.0:8090"));
+    }
+
+    #[tokio::test]
+    async fn one_address_cannot_take_every_viewer_place() {
+        let st = state(Config::default());
+        let watch = |from: &str| {
+            let mut req = Request::builder().uri("/live.flv").body(Body::empty()).unwrap();
+            req.extensions_mut().insert(ConnectInfo(SocketAddr::new(from.parse().unwrap(), 5000)));
+            viewer_router(st.clone()).oneshot(req)
+        };
+        for from in ["2001:db8::1", "127.0.0.1"] {
+            for _ in 0..MAX_VIEWERS_PER_IP {
+                assert_eq!(watch(from).await.unwrap().status(), 200);
+            }
+        }
+        assert_eq!(watch("2001:db8::2").await.unwrap().status(), 429); // same /64 network
+        assert_eq!(watch("203.0.113.9").await.unwrap().status(), 200);
+        assert_eq!(watch("127.0.0.1").await.unwrap().status(), 200); // tunnels are not limited
+    }
+
+    #[tokio::test]
+    async fn this_computer_cannot_be_blacklisted() {
+        let st = state(Config::default());
+        let cookie = login(&st, "203.0.113.1", &[], "test-password").await.cookie.unwrap();
+        let (id, _, _) = st.add_viewer("127.0.0.1".parse().unwrap(), String::new(), "main".into(), true);
+        assert_eq!(admin(&st, &cookie, "/api/kick", json!({ "id": id, "block": true })).await.status, 400);
+        for entry in ["127.0.0.1", "::1", "::ffff:127.0.0.1", "127.0.0.0/8"] {
+            let r = admin(&st, &cookie, "/api/acl/add", json!({ "list": "blacklist", "entry": entry })).await;
+            assert_eq!(r.status, 400, "{entry}");
+        }
+        let body = json!({ "whitelist_enabled": false, "whitelist": [], "blacklist": ["127.0.0.1"] });
+        assert_eq!(admin(&st, &cookie, "/api/acl", body).await.status, 400);
+        assert!(st.cfg.read().blacklist.is_empty());
+        // Other LAN addresses can still be blocked, and an old loopback entry can still be removed.
+        let add = json!({ "list": "blacklist", "entry": "192.168.1.20" });
+        assert_eq!(admin(&st, &cookie, "/api/acl/add", add).await.status, 200);
+        let remove = json!({ "list": "blacklist", "entry": "127.0.0.1" });
+        assert_eq!(admin(&st, &cookie, "/api/acl/remove", remove).await.status, 200);
     }
 
     /// A deeply nested AMF0 value (as could arrive in an RTMP command) is rejected with an error

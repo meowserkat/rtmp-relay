@@ -161,6 +161,13 @@ fn parse_acl_entry(entry: &str) -> Option<IpNet> {
         .or_else(|| e.parse::<IpAddr>().ok().map(|a| IpNet::from(a.to_canonical())))
 }
 
+/// True if blacklisting this entry would block this computer itself. A tunnel or proxy running here brings every
+/// viewer in from that address unless it passes on the real one, so blocking it blocks everybody.
+pub fn covers_this_computer(entry: &str) -> bool {
+    parse_acl_entry(entry)
+        .is_some_and(|n| n.contains(&IpAddr::from([127, 0, 0, 1])) || n.contains(&IpAddr::from(std::net::Ipv6Addr::LOCALHOST)))
+}
+
 /// Whitelist/blacklist parsed once per change instead of on every request.
 #[derive(Default)]
 pub struct Acl {
