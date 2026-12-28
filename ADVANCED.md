@@ -157,7 +157,8 @@ the installer: run `uninstall-service.bat`, run the installer, then stop the ser
 * The admin password is stored only as a PBKDF2 hash.
 * Five wrong admin passwords, viewer passwords or stream keys within 15 minutes lock that address out for 15 minutes.
 * The service runs under the low-privilege **Local Service** account.
-* Connections are limited per address and in total, and closed when they stall.
+* Connections are limited per address and in total, and closed when they stall. One internet address can have 50 streams
+  open at once.
 * RTMP itself is not encrypted: the stream key can be read on the way. Over the internet, send OBS through a VPN if that
   matters to you, and click **New key** if you think a key has leaked.
 * `SHA256SUMS.txt` in each release lets you check a download: `Get-FileHash .\rtmp-relay-setup.exe`.
