@@ -178,10 +178,22 @@ pub struct Acl {
 
 impl Acl {
     fn from_config(c: &Config) -> Self {
+        let parse = |list: &str, entries: &[String]| -> Vec<IpNet> {
+            entries
+                .iter()
+                .filter_map(|e| {
+                    let net = parse_acl_entry(e);
+                    if net.is_none() && !e.trim().is_empty() {
+                        tracing::warn!("{list} entry '{e}' is not an IP or CIDR and is IGNORED. Fix it in config.toml.");
+                    }
+                    net
+                })
+                .collect()
+        };
         Self {
             whitelist_enabled: c.whitelist_enabled,
-            whitelist: c.whitelist.iter().filter_map(|e| parse_acl_entry(e)).collect(),
-            blacklist: c.blacklist.iter().filter_map(|e| parse_acl_entry(e)).collect(),
+            whitelist: parse("whitelist", &c.whitelist),
+            blacklist: parse("blacklist", &c.blacklist),
         }
     }
 }
