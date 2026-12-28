@@ -1,8 +1,8 @@
 # RTMP Relay: handoff
 
-> Moved to `meowserkat/rtmp-relay`. The project is now the repository root; any `rtmp-relay/` paths and `claude-projects` references below are from before the move.
+> Moved from `claude-projects` to `meowserkat/rtmp-relay`. The project is now the repository root.
 
-As of 2026-12-26, version **0.0.22**. Setup and use: [README.md](README.md). Technical guide: [ADVANCED.md](ADVANCED.md).
+As of 2026-12-27, version **0.0.25**. Setup and use: [README.md](README.md). Technical guide: [ADVANCED.md](ADVANCED.md).
 Full history: [CHANGELOG.md](CHANGELOG.md).
 
 ## What it is
@@ -42,24 +42,29 @@ it all. In the planned setup, OBS is on the same LAN and viewers come in through
 | `src/auth.rs`, `src/limits.rs`, `src/proxy.rs` | Sign-in and lockout, connection limits, PROXY protocol |
 | `src/service.rs`, `windows/` | Windows service and installer |
 | `static/` | Admin, viewer and sign-in pages, video player |
-| `../.github/workflows/rtmp-relay-release.yml` | Windows build, tests and publishing |
+| `.github/workflows/rtmp-relay-release.yml` | Windows build, tests and publishing |
 
 ## Current status
 
-- All work is merged into `main` (pull requests 1, 3, 9, 14, 23 and 28). None are open.
-- 0.0.22 is published: [rtmp-relay-setup.exe](https://github.com/meowserkat/rtmp-relay/releases/download/rtmp-relay-latest/rtmp-relay-setup.exe).
-  The Windows build passed its 23 unit tests, plus service, fresh install and upgrade-from-0.0.19 tests.
-- The server runs 0.0.22 (confirmed 2026-12-26), with no separate firewall limit on port 1935.
+- All work is merged into `main`. None open. 0.0.23 to 0.0.25 came from a whole-repo audit (pull requests 1 to 3).
+- 0.0.25 is published: [rtmp-relay-setup.exe](https://github.com/meowserkat/rtmp-relay/releases/download/rtmp-relay-latest/rtmp-relay-setup.exe).
+  28 unit tests pass, and the Windows build (service, fresh install and upgrade tests) passed.
+- The server was last confirmed on 0.0.22 (2026-12-26), with no separate firewall limit on port 1935.
+- The connection limit, keep-alive and blacklist warning changes in 0.0.24 have no tests of their own and have not been
+  tried on a running server.
 - The repository is public on purpose (decided 2026-12-26), so downloads need no GitHub sign-in.
 
 ## Next steps
 
-1. Later: replace `chrono`, which is marked unmaintained (no known vulnerability).
-2. Later: if a fixed `rml_amf0` is released, remove `vendor/rml_amf0` and the `[patch.crates-io]` section in `Cargo.toml`.
+1. Install 0.0.25 on the server, then check the version in the admin panel, OBS and the viewer page.
+2. Audit leftover: `/status` counts viewers even when the stream picker is off (`src/web.rs`).
+3. Audit leftover: the random-text code is written out three times; make it one helper.
+4. Later: replace `chrono`, which is marked unmaintained (no known vulnerability).
+5. Later: if a fixed `rml_amf0` is released, remove `vendor/rml_amf0` and the `[patch.crates-io]` section in `Cargo.toml`.
 
 ## Making a change
 
-1. Work on a branch. Run `cargo test` in `rtmp-relay`. If `rustc` crashes, check SentinelOne first: it caused that before.
+1. Work on a branch. Run `cargo test`. If `rustc` crashes, check SentinelOne first: it caused that before.
 2. Raise `version` in `Cargo.toml`, run `cargo check` so `Cargo.lock` follows, and add a section to `CHANGELOG.md`.
 3. Open a pull request and wait for the Windows build to pass, then merge. A new version number on `main` publishes the
    release and updates the download link.
