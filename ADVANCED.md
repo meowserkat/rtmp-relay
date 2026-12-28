@@ -143,7 +143,9 @@ Every [release](https://github.com/meowserkat/rtmp-relay/releases/tag/rtmp-relay
 window; write it down.
 
 To run it as a service, put the folder somewhere permanent, such as `C:\rtmp-relay\`, and double-click
-`install-service.bat`. `uninstall-service.bat` undoes that. Other commands, in PowerShell as administrator:
+`install-service.bat`. `uninstall-service.bat` undoes that. Installing lets only administrators (and the service) open
+the folder, because it holds your stream keys. Keep nothing else in it: a folder with other files is left open, with a
+warning. Other commands, in PowerShell as administrator:
 
 ```powershell
 .\rtmp-relay.exe status

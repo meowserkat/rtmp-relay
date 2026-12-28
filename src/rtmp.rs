@@ -222,6 +222,40 @@ async fn process(
     Ok(())
 }
 
+/// May this connection publish with this key? If so it now is the stream's publisher: returns the stream, the
+/// session number and the handle that is notified to disconnect it. Otherwise, why not.
+fn authorize_publish(
+    state: &AppState,
+    ip: IpAddr,
+    stream_key: &str,
+    already_publishing: bool,
+) -> Result<(Arc<Channel>, u64, Arc<Notify>), &'static str> {
+    let name = state.stream_for_key(stream_key);
+    // Count wrong keys per IP: 5 within 15 min locks the IP out of RTMP for 15 min.
+    // A key that was replaced a moment ago is refused but not counted: OBS keeps retrying with it, and
+    // would lock its own address out before anyone can paste in the new key.
+    if name.is_some() || !state.retired_keys.contains(stream_key) {
+        if let crate::auth::Check::LockedOut { secs } = state.publish_limiter.attempt(ip, name.is_some()) {
+            if name.is_none() {
+                state.log("publish_lockout", &ip.to_string(), None, None, None,
+                    Some(format!("wrong stream keys, locked for {} min", secs / 60)));
+            }
+            return Err("locked out after wrong stream keys");
+        }
+    }
+    let ch = name.and_then(|n| state.channel(&n)).ok_or("unknown stream key")?;
+    if already_publishing {
+        return Err("this connection is already publishing");
+    }
+    if state.status() == BroadcastState::Off {
+        return Err("broadcast off");
+    }
+    // Checking for and becoming the publisher is one step, so two encoders can't both get in.
+    let session = state.new_session_id();
+    let kick = ch.start_publisher(ip, session).ok_or("stream already has a publisher")?;
+    Ok((ch, session, kick))
+}
+
 fn on_event(
     state: &Arc<AppState>,
     session: &mut ServerSession,
@@ -243,36 +277,8 @@ fn on_event(
             }
         }
         ServerSessionEvent::PublishStreamRequested { request_id, stream_key, .. } => {
-            let name = state.stream_for_key(&stream_key);
-            // Count wrong keys per IP: 5 within 15 min locks the IP out of RTMP for 15 min.
-            // A key that was replaced a moment ago is refused but not counted: OBS keeps retrying with it, and
-            // would lock its own address out before anyone can paste in the new key.
-            let mut locked = false;
-            if name.is_some() || !state.retired_keys.contains(&stream_key) {
-                if let crate::auth::Check::LockedOut { secs } = state.publish_limiter.attempt(ctx.ip, name.is_some()) {
-                    locked = true;
-                    if name.is_none() {
-                        state.log("publish_lockout", &ctx.ip.to_string(), None, None, None,
-                            Some(format!("wrong stream keys, locked for {} min", secs / 60)));
-                    }
-                }
-            }
-            let ch = name.as_deref().and_then(|n| state.channel(n));
-            let session_id = state.new_session_id();
-            let why = match &ch {
-                _ if locked => Some("locked out after wrong stream keys"),
-                None => Some("unknown stream key"),
-                _ if ctx.publishing.is_some() => Some("this connection is already publishing"),
-                _ if state.status() == BroadcastState::Off => Some("broadcast off"),
-                _ => None,
-            };
-            // Checking for and becoming the publisher is one step, so two encoders can't both get in.
-            let accepted = match (&ch, why) {
-                (Some(c), None) => c.start_publisher(ctx.ip, session_id).map(|kick| (c.clone(), kick)),
-                _ => None,
-            };
-            match accepted {
-                Some((ch, kick)) => {
+            match authorize_publish(state, ctx.ip, &stream_key, ctx.publishing.is_some()) {
+                Ok((ch, session_id, kick)) => {
                     state.log("publish_start", &ctx.ip.to_string(), None, None, None,
                         Some(format!("stream {}", ch.name)));
                     ctx.publishing =
@@ -280,9 +286,8 @@ fn on_event(
                     state.bump_routing();
                     session.accept_request(request_id).map_err(err)?
                 }
-                None => {
+                Err(why) => {
                     ctx.close = true;
-                    let why = why.unwrap_or("stream already has a publisher");
                     state.log("denied", &ctx.ip.to_string(), None, None, None, Some(format!("rtmp publish: {why}")));
                     session
                         .reject_request(request_id, "NetStream.Publish.BadName", why)
@@ -319,4 +324,47 @@ fn on_event(
         }
         _ => vec![],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{Config, StreamDef};
+
+    #[test]
+    fn who_may_publish() {
+        let dir = std::env::temp_dir().join(format!("rtmp-relay-test-{}-publish", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = AppState::new(
+            dir.join("config.toml"),
+            Config {
+                viewer_log: dir.join("viewers.log").to_string_lossy().into_owned(),
+                streams: vec![StreamDef { name: "main".into(), key: "good".into(), published: false }],
+                ..Default::default()
+            },
+            None,
+        );
+        let try_key = |ip: &str, key: &str, busy: bool| {
+            authorize_publish(&st, ip.parse().unwrap(), key, busy).map(|(ch, _, _)| ch.name.clone())
+        };
+        let obs = "203.0.113.5";
+        assert_eq!(try_key(obs, "good", true), Err("this connection is already publishing"));
+        assert_eq!(try_key(obs, "good", false), Ok("main".into()));
+        assert_eq!(try_key(obs, "good", false), Err("stream already has a publisher"));
+
+        // A replaced key is refused however often it is retried, without a lockout.
+        st.retired_keys.add("old".into());
+        for _ in 0..10 {
+            assert_eq!(try_key("203.0.113.6", "old", false), Err("unknown stream key"));
+        }
+        assert_eq!(try_key("203.0.113.6", "good", false), Err("stream already has a publisher"));
+
+        // Guessing locks the address out, even for the right key.
+        for _ in 0..4 {
+            assert_eq!(try_key("203.0.113.7", "guess", false), Err("unknown stream key"));
+        }
+        assert_eq!(try_key("203.0.113.7", "guess", false), Err("locked out after wrong stream keys"));
+        assert_eq!(try_key("203.0.113.7", "good", false), Err("locked out after wrong stream keys"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

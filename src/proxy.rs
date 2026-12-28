@@ -98,6 +98,21 @@ pub fn is_local(ip: IpAddr) -> bool {
     }
 }
 
+/// Which address a connection counts as, when its header claims `claimed`. Only a local peer is believed.
+fn client_addr(enabled: bool, peer: SocketAddr, claimed: Option<SocketAddr>) -> SocketAddr {
+    match claimed {
+        Some(a) if enabled && is_local(peer.ip()) => a,
+        Some(_) if !enabled => {
+            tracing::warn!(
+                "received a PROXY protocol header from {peer} but 'Accept PROXY protocol' is off; \
+                 stripped it and using the tunnel address. Turn the option on to log real viewer IPs."
+            );
+            peer
+        }
+        _ => peer,
+    }
+}
+
 /// Consume a PROXY protocol header if one was sent, and return the client address to use.
 ///
 /// The header is ALWAYS stripped when present, even with `enabled == false`, so a tunnel that sends
@@ -124,17 +139,7 @@ pub async fn resolve_peer(enabled: bool, s: &mut TcpStream, peer: SocketAddr) ->
                 Pp::Done(len, addr) => {
                     let mut skip = vec![0u8; len];
                     s.read_exact(&mut skip).await?;
-                    return Ok(match addr {
-                        Some(a) if enabled && is_local(peer.ip()) => a,
-                        Some(_) if !enabled => {
-                            tracing::warn!(
-                                "received a PROXY protocol header from {peer} but 'Accept PROXY protocol' is off; \
-                                 stripped it and using the tunnel address. Turn the option on to log real viewer IPs."
-                            );
-                            peer
-                        }
-                        _ => peer,
-                    });
+                    return Ok(client_addr(enabled, peer, addr));
                 }
             }
         }
@@ -169,6 +174,20 @@ mod tests {
             Pp::Done(28, Some(a)) => assert_eq!(a, "198.51.100.7:50000".parse().unwrap()),
             _ => panic!("expected v2 header"),
         }
+    }
+
+    #[test]
+    fn only_a_local_peer_is_believed() {
+        let addr = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let claimed = addr("198.51.100.7:5000");
+        for local in ["127.0.0.1:1", "192.168.1.9:1", "[::1]:1", "[::ffff:10.0.0.2]:1"] {
+            assert_eq!(client_addr(true, addr(local), Some(claimed)), claimed, "{local}");
+            assert_eq!(client_addr(false, addr(local), Some(claimed)), addr(local), "{local}");
+        }
+        for internet in ["203.0.113.9:1", "[2001:db8::1]:1"] {
+            assert_eq!(client_addr(true, addr(internet), Some(claimed)), addr(internet), "{internet}");
+        }
+        assert_eq!(client_addr(true, addr("127.0.0.1:1"), None), addr("127.0.0.1:1"));
     }
 
     #[test]
